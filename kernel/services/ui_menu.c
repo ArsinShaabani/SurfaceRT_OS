@@ -403,6 +403,11 @@ void ui_menu_thread(void *arg)
     gpio_direction_input(PLATFORM_GPIO_BTN_VOLUP);
     gpio_direction_input(PLATFORM_GPIO_BTN_VOLDN);
     gpio_direction_input(PLATFORM_GPIO_BTN_WIN);
+    /* Baseline initial pin states so a stuck/boot-held button never triggers
+     * a spurious menu edge on startup. */
+    prev_up = (gpio_get_value(PLATFORM_GPIO_BTN_VOLUP) == 0);
+    prev_dn = (gpio_get_value(PLATFORM_GPIO_BTN_VOLDN) == 0);
+    prev_win = (gpio_get_value(PLATFORM_GPIO_BTN_WIN) == 1);
 #endif
 
     for (;;) {

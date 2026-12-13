@@ -136,10 +136,12 @@ void platform_mount_root(void)
 
 void platform_post_mount_init(void)
 {
+    void usb_start_threads(void);
     int usb_net_init(void);
     /* Called after root FAT32 is mounted and scheduler is initialized, so
-     * wlan0 can load /firmware/sd8897.bin + /srtos/wifi.cfg and usb0 can
-     * register backup CDC-ECM / RNDIS USB tethering. */
+     * usbkbd can spawn safely, wlan0 can load /firmware/88w8797.bin + /srtos/wifi.cfg,
+     * and usb0 can register backup CDC-ECM / RNDIS USB tethering. */
+    usb_start_threads();
     (void)wlan_init();
     (void)usb_net_init();
 }

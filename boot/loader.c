@@ -16,7 +16,7 @@
 #include <srtos/bootinfo.h>
 #include <srtos/string.h>
 
-#define LOADER_VERSION "srtos-loader 1.2"
+#define LOADER_VERSION "srtos-loader 1.3"
 #define DEFAULT_KERNEL_BASE 0x82000000ull
 
 static efi_system_table *g_st;
@@ -585,11 +585,16 @@ static int is_menu_trigger_key(const efi_input_key *k)
 static int interactive_menu(struct boot_cfg *cfg, int default_win)
 {
     efi_input_key k;
-    unsigned wait_ms = cfg->timeout_ms ? cfg->timeout_ms : 2000u;
+    unsigned wait_ms = cfg->timeout_ms;
     unsigned elapsed = 0;
     int pressed = 0;
     int drained = 0;
     int fallback = default_win ? 3 : (cfg->safe_mode ? 2 : 1);
+
+    /* Fast boot: skip UEFI Stall() completely when timeout=0. */
+    if (wait_ms == 0u) {
+        return fallback;
+    }
 
     /* Drain stale buffered key events (e.g. Vol-Down held to boot USB). */
     while (drained++ < 32 && poll_key(&k)) {
@@ -861,7 +866,7 @@ efi_status efi_main(efi_handle image_handle, efi_system_table *st)
     g_bs->set_watchdog_timer(0, 0, 0, 0);
 
     log_printf("\n");
-    log_printf("SurfaceRT_OS loader 1.2 (" __DATE__ " " __TIME__ ")\n");
+    log_printf("SurfaceRT_OS loader 1.3 (" __DATE__ " " __TIME__ ")\n");
     log_printf("target: Microsoft Surface 2 (Tegra 4) / Surface RT (Tegra 3)\n");
     log_printf("\n");
 

@@ -8,20 +8,23 @@
 #include <srtos/i2c.h>
 #include <srtos/kernel.h>
 #include <srtos/arch.h>
+#include <srtos/clock.h>
 #include <srtos/string.h>
 #include <srtos/soc.h>
 
 #define I2C_TIMEOUT_US 20000u
+#define I2C_SPIN_MAX   500000u
 #define I2C_BUSES      5
 
 static u8 g_bus_ready[I2C_BUSES];
 
 static void i2c_config_load(uptr base)
 {
-    u32 start = readl(TEGRA_TMR_BASE + TMR_USEC_CNTR);
+    u64 start = clock_uptime_us();
+    u32 spin = 0;
     writel(I2C_MSTR_CONFIG_LOAD, base + I2C_CONFIG_LOAD);
     while (readl(base + I2C_CONFIG_LOAD) & I2C_MSTR_CONFIG_LOAD) {
-        if ((u32)(readl(TEGRA_TMR_BASE + TMR_USEC_CNTR) - start) > 2000u) {
+        if ((clock_uptime_us() - start) > 2000ull || ++spin > I2C_SPIN_MAX) {
             break;
         }
     }
@@ -49,9 +52,10 @@ int i2c_init(void)
 
 static int i2c_wait_xfer(uptr base)
 {
-    u32 start = readl(TEGRA_TMR_BASE + TMR_USEC_CNTR);
+    u64 start = clock_uptime_us();
+    u32 spin = 0;
     while (readl(base + I2C_CNFG) & I2C_CNFG_SEND) {
-        if ((u32)(readl(TEGRA_TMR_BASE + TMR_USEC_CNTR) - start) > I2C_TIMEOUT_US) {
+        if ((clock_uptime_us() - start) > (u64)I2C_TIMEOUT_US || ++spin > I2C_SPIN_MAX) {
             return -1;
         }
     }

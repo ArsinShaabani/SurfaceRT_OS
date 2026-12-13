@@ -485,11 +485,17 @@ int usb_init(void)
     }
     g_usb_ready = 1;
     (void)usb_enumerate_port(0);
-    if (g_kbd_addr > 0) {
-        thread_create("usbkbd", usb_kbd_thread, 0, 4096);
-    }
     pr_info("usb: EHCI host ready @ 0x%08x\n", (u32)(g_cap_base - TEGRA_USB_CAP_OFFSET));
     return 0;
+}
+
+void usb_start_threads(void)
+{
+    static int g_kbd_started;
+    if (!g_kbd_started && g_usb_ready && g_kbd_addr > 0) {
+        g_kbd_started = 1;
+        thread_create("usbkbd", usb_kbd_thread, 0, 4096);
+    }
 }
 
 int usb_control_xfer(int addr, int mps, u8 request_type, u8 request,

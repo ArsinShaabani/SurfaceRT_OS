@@ -40,7 +40,7 @@ BOOT_CFG = """# SurfaceRT_OS boot configuration - read by BOOTARM.EFI
 kernel=KERNEL.ELF
 kernel_base=0x82000000
 cmdline=console=fb,uart loglevel=info
-timeout=1
+timeout=0
 """
 
 

@@ -44,6 +44,7 @@ int driver_init_all(void)
         if (d->initialized || !d->probe) {
             continue;
         }
+        pr_info("driver: probing %s...\n", d->name);
         if (d->probe(d) == 0) {
             d->initialized = 1;
             ok++;

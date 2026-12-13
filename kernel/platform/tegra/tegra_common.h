@@ -19,9 +19,9 @@
 
 /* -------------------------------------------------------------- timers --- */
 #define TEGRA_TMR_BASE       0x60005000u
-#define TMR_USEC_CNTR        0x00
-#define TMR_USEC_CFG         0x0C
-#define TMR_FREEZE           0x14
+#define TMR_USEC_CNTR        0x10u
+#define TMR_USEC_CFG         0x14u
+#define TMR_FREEZE           0x4Cu
 #define TEGRA_TMR_TIMER_BASE 0x60005008u
 #define TMR_PTV              0x00
 #define TMR_PCR              0x04
