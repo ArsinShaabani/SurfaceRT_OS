@@ -75,7 +75,7 @@ def kernel_flags(platform=DEFAULT_PLATFORM):
         raise BuildError("unknown platform %r (known: %s)" %
                          (platform, ", ".join(sorted(PLATFORMS))))
     flags = [f for f in COMMON_ARM if not f.startswith("-mcpu")]
-    return ["-mcpu=" + soc["mcpu"]] + flags + [
+    return ["-mcpu=" + soc["mcpu"], "-mword-relocations"] + flags + [
         "-D" + soc["define"] + "=1",
         "-fno-common", "-O2", "-g",
         "-I" + str(ROOT / "kernel" / "include"),

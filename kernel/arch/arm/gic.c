@@ -208,8 +208,25 @@ void irq_enable_all(void)
     __asm__ __volatile__("cpsie i" ::: "memory");
 }
 
+static inline u32 read_sctlr(void)
+{
+    u32 v;
+    __asm__ __volatile__("mrc p15, 0, %0, c1, c0, 0" : "=r"(v));
+    return v;
+}
+
 void spin_lock(spinlock_t *l)
 {
+    /* Before mmu_init() enables SCTLR.M, RAM is Strongly-Ordered and LDREX/STREX
+     * exclusives can stall/fail on Cortex-A15 during single-core early boot. */
+    if ((read_sctlr() & 1u) == 0u) {
+        while (l->locked) {
+            __asm__ __volatile__("yield" ::: "memory");
+        }
+        l->locked = 1;
+        __asm__ __volatile__("dmb" ::: "memory");
+        return;
+    }
     while (__sync_lock_test_and_set(&l->locked, 1)) {
         while (l->locked) {
             __asm__ __volatile__("yield");
@@ -221,6 +238,11 @@ void spin_lock(spinlock_t *l)
 void spin_unlock(spinlock_t *l)
 {
     __asm__ __volatile__("dmb" ::: "memory");
+    if ((read_sctlr() & 1u) == 0u) {
+        l->locked = 0;
+        __asm__ __volatile__("dmb" ::: "memory");
+        return;
+    }
     __sync_lock_release(&l->locked);
 }
 

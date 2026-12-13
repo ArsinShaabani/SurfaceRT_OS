@@ -121,10 +121,15 @@ void pmm_init(const struct srt_bootinfo *bi)
     }
 
     /* Always reserve bootinfo, framebuffer, and kernel image. */
-    reserve_range((u64)(uptr)bi, (u64)(uptr)bi + PAGE_SIZE);
+    reserve_range((u64)(uptr)bi,
+                  (u64)(uptr)bi + (bi->size ? (u64)bi->size : (u64)sizeof(*bi)));
     if ((bi->loader_flags & SRT_BOOT_FLAG_FB_VALID) && bi->fb.phys) {
         u64 stride = bi->fb.stride ? bi->fb.stride : bi->fb.width;
         reserve_range(bi->fb.phys, bi->fb.phys + stride * bi->fb.height * 4ull);
+    }
+    if (bi->kernel_phys_base && bi->kernel_size) {
+        reserve_range(bi->kernel_phys_base,
+                      bi->kernel_phys_base + bi->kernel_size);
     }
     {
         extern char __kernel_start[], __kernel_end[];

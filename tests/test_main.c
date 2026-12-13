@@ -465,6 +465,150 @@ static void test_elfload(const char *kernel_path)
     free(image);
 }
 
+static u32 encode_arm_movw(u32 rd, u16 imm16)
+{
+    return 0xE3000000u | ((u32)(rd & 0xFu) << 12) |
+           (((u32)(imm16 >> 12) & 0xFu) << 16) | ((u32)imm16 & 0xFFFu);
+}
+
+static u32 encode_arm_movt(u32 rd, u16 imm16)
+{
+    return 0xE3400000u | ((u32)(rd & 0xFu) << 12) |
+           (((u32)(imm16 >> 12) & 0xFu) << 16) | ((u32)imm16 & 0xFFFu);
+}
+
+static u16 decode_arm_movwt(u32 insn)
+{
+    return (u16)((((insn >> 16) & 0xFu) << 12) | (insn & 0xFFFu));
+}
+
+struct movwt_ctx {
+    uintptr_t fixed_base;
+};
+
+static int fixed_alloc(uintptr_t want, uintptr_t size, uintptr_t *got, void *ctx)
+{
+    struct movwt_ctx *c = (struct movwt_ctx *)ctx;
+    (void)want;
+    (void)size;
+    *got = c->fixed_base;
+    return 0;
+}
+
+static void run_movwt_case(u32 link_base, u32 load_offset, u32 orig_sym)
+{
+    /* Minimal little-endian ELF32 ARM ET_EXEC with 1 PT_LOAD and 1 SHT_REL. */
+    struct {
+        u8 ehdr[52];
+        u8 phdr[32];
+        u32 code[8];     /* file offset 84 (0x54): 32 bytes */
+        u32 rels[8];     /* 4 Elf32_Rel entries = 32 bytes */
+        u8 shdrs[3 * 40];
+    } elf;
+    static unsigned char dst_buf[128 * 1024];
+    struct movwt_ctx ctx;
+    struct elf_image img;
+    uintptr_t aligned64k;
+    u32 *w32;
+    u16 *w16;
+    u32 expected;
+    int rc;
+
+    memset(&elf, 0, sizeof(elf));
+    /* Elf32_Ehdr */
+    elf.ehdr[0] = 0x7F; elf.ehdr[1] = 'E'; elf.ehdr[2] = 'L'; elf.ehdr[3] = 'F';
+    elf.ehdr[4] = 1; elf.ehdr[5] = 1; elf.ehdr[6] = 1;
+    w16 = (u16 *)elf.ehdr;
+    w16[8] = 2;   /* ET_EXEC */
+    w16[9] = 40;  /* EM_ARM */
+    w32 = (u32 *)elf.ehdr;
+    w32[5] = 1;                    /* e_version */
+    w32[6] = link_base;            /* e_entry */
+    w32[7] = 52;                   /* e_phoff */
+    w32[8] = (u32)((u8 *)elf.shdrs - (u8 *)&elf); /* e_shoff */
+    w16[20] = 52;                  /* e_ehsize */
+    w16[21] = 32;                  /* e_phentsize */
+    w16[22] = 1;                   /* e_phnum */
+    w16[23] = 40;                  /* e_shentsize */
+    w16[24] = 3;                   /* e_shnum */
+
+    /* Elf32_Phdr */
+    w32 = (u32 *)elf.phdr;
+    w32[0] = 1;                    /* PT_LOAD */
+    w32[1] = 84;                   /* p_offset (code) */
+    w32[2] = link_base;            /* p_vaddr */
+    w32[3] = link_base;            /* p_paddr */
+    w32[4] = sizeof(elf.code);     /* p_filesz */
+    w32[5] = sizeof(elf.code);     /* p_memsz */
+    w32[6] = 5;                    /* PF_R | PF_X */
+    w32[7] = 4;
+
+    /* Separate MOVW/MOVT pairs:
+     *   code[0] = MOVW r3, lo(orig_sym) @ link_base + 0
+     *   code[1] = NOP
+     *   code[2] = MOVT r3, hi(orig_sym) @ link_base + 8   (gap 8)
+     *   code[3] = MOVW r2, lo(orig_sym) @ link_base + 12
+     *   code[4] = NOP
+     *   code[5] = NOP
+     *   code[6] = MOVT r2, hi(orig_sym) @ link_base + 24  (gap 12) */
+    elf.code[0] = encode_arm_movw(3, (u16)(orig_sym & 0xFFFFu));
+    elf.code[1] = 0xE1A00000u;
+    elf.code[2] = encode_arm_movt(3, (u16)(orig_sym >> 16));
+    elf.code[3] = encode_arm_movw(2, (u16)(orig_sym & 0xFFFFu));
+    elf.code[4] = 0xE1A00000u;
+    elf.code[5] = 0xE1A00000u;
+    elf.code[6] = encode_arm_movt(2, (u16)(orig_sym >> 16));
+    elf.code[7] = 0xE12FFF1Eu;
+
+    /* SHT_REL entries with different symbols & separated offsets */
+    elf.rels[0] = link_base + 0u;  elf.rels[1] = (1u << 8) | 43u; /* MOVW sym 1 */
+    elf.rels[2] = link_base + 8u;  elf.rels[3] = (1u << 8) | 44u; /* MOVT sym 1 */
+    elf.rels[4] = link_base + 12u; elf.rels[5] = (2u << 8) | 43u; /* MOVW sym 2 */
+    elf.rels[6] = link_base + 24u; elf.rels[7] = (2u << 8) | 44u; /* MOVT sym 2 */
+
+    /* Section 1: .text (SHF_ALLOC) */
+    w32 = (u32 *)(elf.shdrs + 40);
+    w32[1] = 1;                    /* SHT_PROGBITS */
+    w32[2] = 0x2 | 0x4;            /* SHF_ALLOC | SHF_EXECINSTR */
+    w32[3] = link_base;
+    w32[4] = 84;
+    w32[5] = sizeof(elf.code);
+
+    /* Section 2: .rel.text (SHT_REL, sh_info = 1) */
+    w32 = (u32 *)(elf.shdrs + 80);
+    w32[1] = 9;                    /* SHT_REL */
+    w32[4] = (u32)((u8 *)elf.rels - (u8 *)&elf);
+    w32[5] = sizeof(elf.rels);
+    w32[7] = 1;                    /* sh_info = .text */
+
+    aligned64k = ((uintptr_t)dst_buf + 0xFFFFu) & ~(uintptr_t)0xFFFFu;
+    ctx.fixed_base = aligned64k + (load_offset & 0xFFFFu);
+    memset(&img, 0, sizeof(img));
+    rc = elf_load_image(&elf, sizeof(elf), link_base, fixed_alloc, &ctx, &img);
+    CHECK_EQ(rc, ELF_OK);
+    CHECK_EQ(img.relocations, 4);
+
+    expected = orig_sym + (u32)(img.load_base - img.link_base);
+    {
+        const u32 *loaded = (const u32 *)img.load_base;
+        u32 got3 = ((u32)decode_arm_movwt(loaded[2]) << 16) |
+                   decode_arm_movwt(loaded[0]);
+        u32 got2 = ((u32)decode_arm_movwt(loaded[6]) << 16) |
+                   decode_arm_movwt(loaded[3]);
+        CHECK_EQ(got3, expected);
+        CHECK_EQ(got2, expected);
+    }
+}
+
+static void test_elfload_movwt_pairs(void)
+{
+    printf("elfload separated MOVW/MOVT + bootinfo capacity\n");
+    CHECK(SRT_MAX_MEM_REGIONS >= 256);
+    /* Test both zero low-16 offset and forced low-16 carry into upper 16 bits. */
+    run_movwt_case(0x82000000u, 0x0000u, 0x82001234u);
+    run_movwt_case(0x82000000u, 0x1000u, 0x8200FFF0u);
+}
+
 /* --------------------------------------------------------------- arch/net --- */
 static void test_efi_and_cache(void)
 {
@@ -646,6 +790,7 @@ int main(int argc, char **argv)
     test_net_and_hid();
     test_wifi_and_rndis();
     test_elfload(kernel);
+    test_elfload_movwt_pairs();
 
     printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

@@ -320,6 +320,7 @@ int fb_console_is_enabled(void)
 
 static u32 g_col, g_row, g_cols, g_rows;
 static u32 g_fg = 0x00E8F0FFu, g_bg = 0x00101820u;
+static int g_console_registered;
 static struct console g_fb_console;
 
 static void fb_console_putc(char c)
@@ -387,11 +388,12 @@ static void fb_console_write(const char *s, u32 len)
     for (i = 0; i < len; i++) {
         fb_console_putc(s[i]);
     }
+    fb_flush();
 }
 
 void fb_register_console(void)
 {
-    if (!g_ready) {
+    if (!g_ready || g_console_registered) {
         return;
     }
     g_cols = g_fb.width / CHAR_W;
@@ -402,6 +404,7 @@ void fb_register_console(void)
     g_fb_console.write = fb_console_write;
     g_fb_console.read = 0;
     console_register(&g_fb_console);
+    g_console_registered = 1;
     pr_info("fb0: text console %ux%u characters (%ux%u px cells)\n", g_cols,
             g_rows, CHAR_W, CHAR_H);
 }

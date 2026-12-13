@@ -66,10 +66,22 @@ _start:
     msr     cpsr_c, r0
 
     /*
-     * Clean & invalidate every level of D-cache up to PoC BEFORE turning off
-     * SCTLR.C / SCTLR.M so dirty lines written by the UEFI loader are never
-     * discarded. Follows ARM ARM B2.2.7; never touches r10/r11.
+     * Follow ARMv7 ARM B2.2.7: disable MMU, D-cache, I-cache, branch prediction,
+     * and High Vectors (V) first so no new cache lines are allocated while
+     * cleaning & invalidating every D-cache level to PoC.
      */
+    mrc     p15, 0, r0, c1, c0, 0
+    bic     r0, r0, #(1 << 0)        /* M: MMU          */
+    bic     r0, r0, #(1 << 2)        /* C: D-cache      */
+    bic     r0, r0, #(1 << 11)       /* Z: branch pred  */
+    bic     r0, r0, #(1 << 12)       /* I: I-cache      */
+    bic     r0, r0, #(1 << 13)       /* V: low vectors (use VBAR) */
+    mcr     p15, 0, r0, c1, c0, 0
+    dsb
+    isb
+
+    /* Clean & invalidate every level of D-cache up to PoC using registers only
+     * (no literal-pool memory reads inside the loop). Never touches r10/r11. */
     mrc     p15, 1, r0, c0, c0, 1    /* CLIDR */
     ands    r3, r0, #0x07000000      /* LoC bits 26:24 */
     mov     r3, r3, lsr #23          /* LoC * 2 */
@@ -86,10 +98,10 @@ _start:
     mrc     p15, 1, r1, c0, c0, 0    /* CCSIDR */
     and     r2, r1, #7
     add     r2, r2, #4               /* r2 = log2(line_size) */
-    ldr     r4, =0x3ff
+    movw    r4, #0x3ff
     ands    r4, r4, r1, lsr #3       /* r4 = max way index */
     clz     r5, r4                   /* r5 = bit position of way in DCCISW */
-    ldr     r7, =0x7fff
+    movw    r7, #0x7fff
     ands    r7, r7, r1, lsr #13      /* r7 = max set index */
 3:
     mov     r6, r7                   /* r6 = set counter */
@@ -116,17 +128,6 @@ _start:
     mcr     p15, 0, r0, c7, c5, 0    /* ICIALLU */
     mcr     p15, 0, r0, c7, c5, 6    /* BPIALL  */
     mcr     p15, 0, r0, c8, c7, 0    /* TLBIALL */
-    dsb
-    isb
-
-    /* Disable MMU, D-cache, I-cache, branch prediction, and High Vectors (V). */
-    mrc     p15, 0, r0, c1, c0, 0
-    bic     r0, r0, #(1 << 0)        /* M: MMU          */
-    bic     r0, r0, #(1 << 2)        /* C: D-cache      */
-    bic     r0, r0, #(1 << 11)       /* Z: branch pred  */
-    bic     r0, r0, #(1 << 12)       /* I: I-cache      */
-    bic     r0, r0, #(1 << 13)       /* V: low vectors (use VBAR) */
-    mcr     p15, 0, r0, c1, c0, 0
     dsb
     isb
 

@@ -73,7 +73,9 @@ static int probe_display(struct driver *d)
     if (!g_bi || !(g_bi->loader_flags & SRT_BOOT_FLAG_FB_VALID)) {
         return -1;
     }
-    fb_init(&g_bi->fb);
+    if (!fb_available()) {
+        fb_init(&g_bi->fb);
+    }
     g_have_display = 1;
     /* Take over the display controller when possible; if that fails we keep
      * the firmware framebuffer, which is enough for every service. */

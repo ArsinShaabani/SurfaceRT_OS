@@ -194,88 +194,138 @@ int elf_load_image(const void *file, uintptr_t file_size, uintptr_t want_base,
         }
     }
 
-    /* Apply absolute relocations so the image runs at its new address. */
+    /* Apply absolute relocations so the image runs at its new address.
+     *
+     * Two passes guarantee correct carry propagation for separated MOVW/MOVT
+     * pairs: Pass 1 updates every R_ARM_MOVT_ABS while paired MOVW instructions
+     * still hold their original low-16 bits; Pass 2 updates R_ARM_ABS32,
+     * R_ARM_RELATIVE and R_ARM_MOVW_ABS_NC. */
     if (bias != 0 && eh->e_shoff && eh->e_shnum) {
         const elf32_shdr *sh;
+        int pass;
         if (eh->e_shoff + (uintptr_t)eh->e_shnum * sizeof(elf32_shdr) > file_size) {
             return ELF_E_TRUNCATED;
         }
         sh = (const elf32_shdr *)(base + eh->e_shoff);
-        for (i = 0; i < eh->e_shnum; i++) {
-            const elf32_rel *rels;
-            uint32_t j, n;
-            if (sh[i].sh_type != SHT_REL || !sh[i].sh_size) {
-                continue;
-            }
-            if (sh[i].sh_offset + (uintptr_t)sh[i].sh_size > file_size) {
-                return ELF_E_TRUNCATED;
-            }
-            rels = (const elf32_rel *)(base + sh[i].sh_offset);
-            n = sh[i].sh_size / sizeof(elf32_rel);
-            for (j = 0; j < n; j++) {
-                uint32_t type = rels[j].r_info & 0xFF;
-                uintptr_t target = (uintptr_t)(rels[j].r_offset + bias);
-
-                if (is_pc_relative(type)) {
+        for (pass = 0; pass < 2; pass++) {
+            for (i = 0; i < eh->e_shnum; i++) {
+                const elf32_rel *rels;
+                uint32_t j, n;
+                if (sh[i].sh_type != SHT_REL || !sh[i].sh_size) {
                     continue;
                 }
-                if (!in_range(target, got, span_end - span_start)) {
-                    return ELF_E_BAD_RANGE;
+                if (sh[i].sh_info >= eh->e_shnum ||
+                    (sh[i].sh_info != 0 && !(sh[sh[i].sh_info].sh_flags & SHF_ALLOC))) {
+                    continue;
                 }
-                switch (type) {
-                case R_ARM_ABS32:
-                case R_ARM_RELATIVE:
-                    *(uint32_t *)(uintptr_t)target += (uint32_t)bias;
-                    reloc_count++;
-                    break;
-                case R_ARM_MOVW_ABS_NC: {
-                    /* The upper half lives in the neighbouring MOVT; rebuild the
-                     * full address, add the bias and split it again so that
-                     * carries are correct. */
-                    uint32_t lo_imm = movw_imm(*(uint32_t *)(uintptr_t)target);
-                    uint32_t hi_imm = 0;
-                    uint32_t found = 0, k, m;
-                    for (k = 0; k < eh->e_shnum && !found; k++) {
-                        const elf32_rel *r2;
-                        uint32_t n2;
-                        if (sh[k].sh_type != SHT_REL || !sh[k].sh_size) {
+                if (sh[i].sh_offset + (uintptr_t)sh[i].sh_size > file_size) {
+                    return ELF_E_TRUNCATED;
+                }
+                rels = (const elf32_rel *)(base + sh[i].sh_offset);
+                n = sh[i].sh_size / sizeof(elf32_rel);
+                for (j = 0; j < n; j++) {
+                    uint32_t type = rels[j].r_info & 0xFFu;
+                    uint32_t sym = rels[j].r_info >> 8;
+                    uintptr_t target = (uintptr_t)(rels[j].r_offset + bias);
+
+                    if (is_pc_relative(type)) {
+                        continue;
+                    }
+                    if (!in_range(target, got, span_end - span_start)) {
+                        return ELF_E_BAD_RANGE;
+                    }
+                    if (pass == 0) {
+                        if (type != R_ARM_MOVT_ABS) {
                             continue;
                         }
-                        r2 = (const elf32_rel *)(base + sh[k].sh_offset);
-                        n2 = sh[k].sh_size / sizeof(elf32_rel);
-                        for (m = 0; m < n2; m++) {
-                            if (r2[m].r_offset == rels[j].r_offset + 4 &&
-                                (r2[m].r_info & 0xFF) == R_ARM_MOVT_ABS) {
-                                uintptr_t t2 = (uintptr_t)(rels[j].r_offset + 4 + bias);
-                                if (!in_range(t2, got, span_end - span_start)) {
-                                    return ELF_E_BAD_RANGE;
+                        {
+                            uint32_t insn = *(uint32_t *)(uintptr_t)target;
+                            uint32_t hi_imm = movt_imm(insn);
+                            uint32_t rd = (insn >> 12) & 0xFu;
+                            uint32_t new_hi;
+
+                            if (((uint32_t)bias & 0xFFFFu) == 0u) {
+                                new_hi = (hi_imm + ((uint32_t)bias >> 16)) & 0xFFFFu;
+                            } else {
+                                /* Find the matching R_ARM_MOVW_ABS_NC in this section
+                                 * (backward first, then forward within 128 bytes) to
+                                 * capture any low-16 carry into bit 16. */
+                                uint32_t lo_imm = 0;
+                                int found = 0;
+                                uint32_t m;
+                                for (m = j; m > 0; m--) {
+                                    uint32_t idx = m - 1u;
+                                    uint32_t t2_off = rels[idx].r_offset;
+                                    if (rels[j].r_offset >= t2_off &&
+                                        rels[j].r_offset - t2_off > 128u) {
+                                        break;
+                                    }
+                                    if ((rels[idx].r_info & 0xFFu) == R_ARM_MOVW_ABS_NC &&
+                                        (rels[idx].r_info >> 8) == sym) {
+                                        uintptr_t t2 = (uintptr_t)(t2_off + bias);
+                                        if (in_range(t2, got, span_end - span_start)) {
+                                            uint32_t w_insn = *(uint32_t *)(uintptr_t)t2;
+                                            if (((w_insn >> 12) & 0xFu) == rd) {
+                                                lo_imm = movw_imm(w_insn);
+                                                found = 1;
+                                                break;
+                                            }
+                                        }
+                                    }
                                 }
-                                hi_imm = movt_imm(*(uint32_t *)(uintptr_t)t2);
-                                found = 1;
-                                break;
+                                if (!found) {
+                                    for (m = j + 1u; m < n; m++) {
+                                        uint32_t t2_off = rels[m].r_offset;
+                                        if (t2_off >= rels[j].r_offset &&
+                                            t2_off - rels[j].r_offset > 128u) {
+                                            break;
+                                        }
+                                        if ((rels[m].r_info & 0xFFu) == R_ARM_MOVW_ABS_NC &&
+                                            (rels[m].r_info >> 8) == sym) {
+                                            uintptr_t t2 = (uintptr_t)(t2_off + bias);
+                                            if (in_range(t2, got, span_end - span_start)) {
+                                                uint32_t w_insn = *(uint32_t *)(uintptr_t)t2;
+                                                if (((w_insn >> 12) & 0xFu) == rd) {
+                                                    lo_imm = movw_imm(w_insn);
+                                                    found = 1;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (found) {
+                                    uint32_t full = ((hi_imm << 16) | lo_imm) + (uint32_t)bias;
+                                    new_hi = (full >> 16) & 0xFFFFu;
+                                } else {
+                                    new_hi = (hi_imm + ((uint32_t)bias >> 16)) & 0xFFFFu;
+                                }
                             }
+                            *(uint32_t *)(uintptr_t)target = set_movt_imm(insn, new_hi);
+                            reloc_count++;
                         }
+                        continue;
                     }
-                    {
-                        uint32_t full = (hi_imm << 16) | lo_imm;
-                        full += (uint32_t)bias;
-                        *(uint32_t *)(uintptr_t)target =
-                            set_movw_imm(*(uint32_t *)(uintptr_t)target, full & 0xFFFF);
-                        if (found) {
-                            uintptr_t t2 = (uintptr_t)(rels[j].r_offset + 4 + bias);
-                            *(uint32_t *)(uintptr_t)t2 =
-                                set_movt_imm(*(uint32_t *)(uintptr_t)t2,
-                                            (full >> 16) & 0xFFFF);
-                        }
+
+                    switch (type) {
+                    case R_ARM_ABS32:
+                    case R_ARM_RELATIVE:
+                        *(uint32_t *)(uintptr_t)target += (uint32_t)bias;
+                        reloc_count++;
+                        break;
+                    case R_ARM_MOVW_ABS_NC: {
+                        uint32_t insn = *(uint32_t *)(uintptr_t)target;
+                        uint32_t new_lo = (movw_imm(insn) + ((uint32_t)bias & 0xFFFFu)) & 0xFFFFu;
+                        *(uint32_t *)(uintptr_t)target = set_movw_imm(insn, new_lo);
+                        reloc_count++;
+                        break;
                     }
-                    reloc_count++;
-                    break;
-                }
-                case R_ARM_MOVT_ABS:
-                    /* handled together with its MOVW; ignore here */
-                    break;
-                default:
-                    return ELF_E_RELOC_UNSUPPORTED;
+                    case R_ARM_MOVT_ABS:
+                        /* already updated in pass 0 */
+                        break;
+                    default:
+                        return ELF_E_RELOC_UNSUPPORTED;
+                    }
                 }
             }
         }

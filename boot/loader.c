@@ -8,25 +8,16 @@
  *   4. place the kernel at a page-aligned physical address and relocate it
  *   5. build srt_bootinfo, ExitBootServices(), flush caches, jump to kernel
  *
- * After ExitBootServices() no firmware code may be called; diagnostics from
- * that point go directly to UART-A only if CAR confirms it is clocked/unreset.
+ * After ExitBootServices() no firmware code or unmapped MMIO may be touched
+ * before the kernel resets the MMU cleanly.
  */
 #include "efi.h"
 #include "elfload.h"
 #include <srtos/bootinfo.h>
 #include <srtos/string.h>
 
-#define LOADER_VERSION "srtos-loader 1.1"
+#define LOADER_VERSION "srtos-loader 1.2"
 #define DEFAULT_KERNEL_BASE 0x82000000ull
-
-/* Tegra CAR & UART-A (post-ExitBootServices diagnostics only). */
-#define TEGRA_CAR_BASE      0x60006000u
-#define CAR_RST_DEVICES_L   0x004u
-#define CAR_CLK_OUT_ENB_L   0x010u
-#define TEGRA_UART_A        0x70006000u
-#define UART_THR            0x00u
-#define UART_LSR            0x14u
-#define UART_LSR_THRE       0x20u
 
 static efi_system_table *g_st;
 static efi_boot_services *g_bs;
@@ -34,61 +25,14 @@ static efi_simple_text_output *g_con;
 static efi_simple_text_input *g_con_in;
 static efi_handle g_image_handle;
 static struct srt_framebuffer g_fb;
-static u32 g_uart_ready;
 
 /* ------------------------------------------------------------------ output --- */
-static void uart_probe_safe(void)
-{
-    volatile u32 *rst = (volatile u32 *)(uintptr_t)(TEGRA_CAR_BASE + CAR_RST_DEVICES_L);
-    volatile u32 *clk = (volatile u32 *)(uintptr_t)(TEGRA_CAR_BASE + CAR_CLK_OUT_ENB_L);
-    volatile u32 *lsr = (volatile u32 *)(uintptr_t)(TEGRA_UART_A + UART_LSR);
-    u32 bit6 = 1u << 6;
-
-    /* Never touch 0x70006000 if UART-A is held in reset or unclocked (APB
-     * access to an unclocked Tegra peripheral can hang the bus). */
-    if ((*rst & bit6) != 0 || (*clk & bit6) == 0) {
-        g_uart_ready = 0;
-        return;
-    }
-    if (lsr[0] == 0 && lsr[0] == 0) {
-        g_uart_ready = 0;
-        return;
-    }
-    g_uart_ready = 1;
-}
-
-static void uart_putc(char c)
-{
-    volatile u32 *thr;
-    volatile u32 *lsr;
-    int spin = 100000;
-    if (!g_uart_ready) {
-        return;
-    }
-    thr = (volatile u32 *)(uintptr_t)(TEGRA_UART_A + UART_THR);
-    lsr = (volatile u32 *)(uintptr_t)(TEGRA_UART_A + UART_LSR);
-    while (!(lsr[0] & UART_LSR_THRE) && spin-- > 0) {
-    }
-    thr[0] = (u32)(unsigned char)c;
-}
-
-static void uart_write(const char *s)
-{
-    while (*s) {
-        if (*s == '\n') {
-            uart_putc('\r');
-        }
-        uart_putc(*s++);
-    }
-}
-
 static void con_write_utf8(const char *s)
 {
     uint16_t buf[256];
     size_t n = 0;
     const char *p = s;
 
-    uart_write(s);
     if (!g_con) {
         return;
     }
@@ -413,6 +357,15 @@ static int efi_alloc_pages(uintptr_t want, uintptr_t size, uintptr_t *got, void 
         log_printf("loader: 0x%llx busy (0x%lx), allocating anywhere\n",
                    (unsigned long long)want, (unsigned long)st);
     }
+    /* Fallback: over-allocate by 64 KiB and align up so relocation bias is
+     * 64 KiB aligned whenever possible (zero MOVW/MOVT low-16 carry). */
+    addr = 0;
+    st = g_bs->allocate_pages(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA,
+                              (size_t)(pages + 16u), &addr);
+    if (!EFI_ERROR(st)) {
+        *got = (uintptr_t)((addr + 0xFFFFull) & ~0xFFFFull);
+        return 0;
+    }
     addr = 0;
     st = g_bs->allocate_pages(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA,
                               (size_t)pages, &addr);
@@ -444,9 +397,10 @@ static int memmap_fill(struct srt_bootinfo *bi)
         g_bs->free_pool(map);
         return -1;
     }
+    bi->mem_region_capacity = SRT_MAX_MEM_REGIONS;
     bi->mem_region_count = 0;
     for (i = 0; (size_t)i < size / descsize &&
-                bi->mem_region_count < SRT_MAX_MEM_REGIONS; i++) {
+                bi->mem_region_count < (SRT_MAX_MEM_REGIONS - 3u); i++) {
         efi_memory_descriptor *d = (efi_memory_descriptor *)((char *)map +
                                                            (size_t)i * descsize);
         struct srt_mem_region *r = &bi->mem[bi->mem_region_count];
@@ -612,34 +566,54 @@ static void flush_range_for_kernel(uintptr_t start, uintptr_t len)
     __asm__ __volatile__("isb");
 }
 
+static int is_menu_trigger_key(const efi_input_key *k)
+{
+    if (k->unicode_char == '1' || k->unicode_char == '2' ||
+        k->unicode_char == '3' || k->unicode_char == '\r' ||
+        k->unicode_char == '\n' || k->unicode_char == ' ') {
+        return 1;
+    }
+    /* Up/Down/Right/Left/ESC scan codes (e.g. hardware buttons / arrows). */
+    if (k->scan_code == 0x01u || k->scan_code == 0x02u ||
+        k->scan_code == 0x05u || k->scan_code == 0x06u ||
+        k->scan_code == 0x17u) {
+        return 1;
+    }
+    return 0;
+}
+
 static int interactive_menu(struct boot_cfg *cfg, int default_win)
 {
     efi_input_key k;
-    unsigned wait_ms = cfg->timeout_ms ? cfg->timeout_ms : 1500u;
+    unsigned wait_ms = cfg->timeout_ms ? cfg->timeout_ms : 2000u;
     unsigned elapsed = 0;
     int pressed = 0;
+    int drained = 0;
+    int fallback = default_win ? 3 : (cfg->safe_mode ? 2 : 1);
+
+    /* Drain stale buffered key events (e.g. Vol-Down held to boot USB). */
+    while (drained++ < 32 && poll_key(&k)) {
+    }
 
     while (elapsed < wait_ms) {
-        if (poll_key(&k)) {
+        if (poll_key(&k) && is_menu_trigger_key(&k)) {
             pressed = 1;
             break;
         }
         delay_ms(50);
         elapsed += 50;
     }
-    if (!pressed && !cfg->timeout_ms) {
-        return default_win ? 3 : (cfg->safe_mode ? 2 : 1);
-    }
     if (!pressed) {
-        return default_win ? 3 : (cfg->safe_mode ? 2 : 1);
+        return fallback;
     }
 
-    log_printf("\nBoot Menu:\n");
+    log_printf("\nBoot Menu (auto-boot in 5s):\n");
     log_printf("  [1] SurfaceRT_OS (Normal)\n");
     log_printf("  [2] SurfaceRT_OS (Safe Mode - read-only eMMC, verbose log)\n");
     log_printf("  [3] Windows RT (chainload bootmgfw)\n");
     log_printf("Select 1, 2, or 3 (or Enter for default): ");
-    for (;;) {
+    elapsed = 0;
+    while (elapsed < 5000u) {
         if (k.unicode_char == '1') {
             log_printf("1\n");
             return 1;
@@ -654,12 +628,17 @@ static int interactive_menu(struct boot_cfg *cfg, int default_win)
         }
         if (k.unicode_char == '\r' || k.unicode_char == '\n') {
             log_printf("\n");
-            return default_win ? 3 : 1;
+            return fallback;
         }
-        while (!poll_key(&k)) {
+        k.unicode_char = 0;
+        k.scan_code = 0;
+        if (!poll_key(&k)) {
             delay_ms(25);
+            elapsed += 25;
         }
     }
+    log_printf("(timeout, booting default)\n");
+    return fallback;
 }
 
 /* ------------------------------------------------------------------- main ---- */
@@ -791,7 +770,9 @@ static void load_and_jump(void)
         bi->ram_size = (ram_end > bi->ram_base) ? ram_end - bi->ram_base : 0;
     }
     memmap_add_reserved(bi, bi->kernel_phys_base, bi->kernel_size, SRT_MEM_RESERVED);
-    memmap_add_reserved(bi, bi_phys, EFI_PAGE_SIZE, SRT_MEM_RESERVED);
+    memmap_add_reserved(bi, bi_phys,
+                        (uint64_t)EFI_SIZE_TO_PAGES(sizeof(*bi)) * EFI_PAGE_SIZE,
+                        SRT_MEM_RESERVED);
     if (g_fb.phys) {
         memmap_add_reserved(bi, g_fb.phys,
                             (uint64_t)g_fb.stride * g_fb.height * 4ull,
@@ -845,8 +826,23 @@ static void load_and_jump(void)
         return;
     }
 
-    uart_probe_safe();
-    uart_write("loader: ExitBootServices ok, flushing caches & jumping\n");
+    /* Draw a 24x24 cyan checkpoint marker at top-right of the GOP framebuffer
+     * right after ExitBootServices() succeeds, without touching unmapped MMIO. */
+    if (g_fb.phys && g_fb.width >= 32u && g_fb.height >= 32u) {
+        uint32_t stride = g_fb.stride ? g_fb.stride : g_fb.width;
+        uint32_t x0 = g_fb.width - 32u;
+        uint32_t y0 = 8u;
+        uint32_t px = (g_fb.format == SRT_FB_RGBX) ? 0x00FFE500u : 0x0000E5FFu;
+        volatile uint32_t *fb_base = (volatile uint32_t *)(uintptr_t)g_fb.phys;
+        uint32_t r, c;
+        for (r = 0; r < 24u; r++) {
+            volatile uint32_t *row = fb_base + (size_t)(y0 + r) * stride + x0;
+            for (c = 0; c < 24u; c++) {
+                row[c] = px;
+            }
+            flush_range_for_kernel((uintptr_t)row, 24u * sizeof(uint32_t));
+        }
+    }
     flush_range_for_kernel((uintptr_t)bi, sizeof(*bi));
     flush_range_for_kernel(img.load_base, img.span);
     ((kernel_entry_fn)img.entry)(bi, SRT_BOOT_MAGIC);
@@ -865,7 +861,7 @@ efi_status efi_main(efi_handle image_handle, efi_system_table *st)
     g_bs->set_watchdog_timer(0, 0, 0, 0);
 
     log_printf("\n");
-    log_printf("SurfaceRT_OS loader 1.1 (" __DATE__ " " __TIME__ ")\n");
+    log_printf("SurfaceRT_OS loader 1.2 (" __DATE__ " " __TIME__ ")\n");
     log_printf("target: Microsoft Surface 2 (Tegra 4) / Surface RT (Tegra 3)\n");
     log_printf("\n");
 

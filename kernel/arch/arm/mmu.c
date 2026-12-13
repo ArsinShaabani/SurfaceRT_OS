@@ -104,6 +104,40 @@ int mmu_init(void)
         max_ram = 0x100000000ull;
     }
 
+    /* Guarantee the running kernel image and bootinfo are mapped WB even if
+     * the firmware memory map was noisy or sparse. */
+    {
+        extern char __kernel_start[], __kernel_end[];
+        u64 kstart = (u64)(uptr)__kernel_start;
+        u64 kend = (u64)(uptr)__kernel_end;
+        if (kstart >= (u64)TEGRA_RAM_BASE && kend > kstart && kend <= 0x100000000ull) {
+            map_section_range(kstart, kend, MMU_ATTR_NORMAL_WB);
+            if (kend > max_ram) {
+                max_ram = kend;
+            }
+        }
+        if (g_bi) {
+            u64 bstart = (u64)(uptr)g_bi;
+            u64 bend = bstart + (g_bi->size ? (u64)g_bi->size : (u64)sizeof(*g_bi));
+            if (bstart >= (u64)TEGRA_RAM_BASE && bend <= 0x100000000ull) {
+                map_section_range(bstart, bend, MMU_ATTR_NORMAL_WB);
+                if (bend > max_ram) {
+                    max_ram = bend;
+                }
+            }
+            if (g_bi->kernel_phys_base >= (u64)TEGRA_RAM_BASE && g_bi->kernel_size) {
+                u64 pstart = g_bi->kernel_phys_base;
+                u64 pend = pstart + g_bi->kernel_size;
+                if (pend <= 0x100000000ull) {
+                    map_section_range(pstart, pend, MMU_ATTR_NORMAL_WB);
+                    if (pend > max_ram) {
+                        max_ram = pend;
+                    }
+                }
+            }
+        }
+    }
+
     if (g_bi && (g_bi->loader_flags & SRT_BOOT_FLAG_FB_VALID) && g_bi->fb.phys) {
         u64 fb_end = g_bi->fb.phys +
                      (u64)(g_bi->fb.stride ? g_bi->fb.stride : g_bi->fb.width) *

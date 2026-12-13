@@ -12,7 +12,7 @@
 #define SRT_BOOT_MAGIC 0x31545253u /* "SRT1" */
 #define SRT_BOOT_ABI 1
 
-#define SRT_MAX_MEM_REGIONS 64
+#define SRT_MAX_MEM_REGIONS 256
 #define SRT_CMDLINE_MAX 256
 
 enum srt_mem_type {
