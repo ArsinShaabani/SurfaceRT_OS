@@ -54,6 +54,7 @@ R_ARM_THM_MOVT_PREL = 50
 DT_NULL, DT_REL, DT_RELSZ, DT_RELENT = 0, 17, 18, 19
 
 # ------------------------------------------------------------------ PE bits ---
+IMAGE_FILE_MACHINE_ARMTHUMB_MIXED = 0x01C2
 IMAGE_FILE_MACHINE_ARMNT = 0x01C4
 PE32_MAGIC = 0x10B
 
@@ -70,6 +71,7 @@ IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER = 12
 IMAGE_SCN_CNT_CODE = 0x00000020
 IMAGE_SCN_CNT_INITIALIZED_DATA = 0x00000040
 IMAGE_SCN_CNT_UNINITIALIZED_DATA = 0x00000080
+IMAGE_SCN_MEM_DISCARDABLE = 0x02000000
 IMAGE_SCN_MEM_EXECUTE = 0x20000000
 IMAGE_SCN_MEM_READ = 0x40000000
 IMAGE_SCN_MEM_WRITE = 0x80000000
@@ -321,6 +323,7 @@ def build_pe(elf, subsystem, section_align=0x1000, file_align=0x200):
         pe_sections.append(dict(name=".reloc", va=reloc_rva, vsize=reloc_size,
                                 data=bytes(reloc),
                                 chars=(IMAGE_SCN_CNT_INITIALIZED_DATA |
+                                       IMAGE_SCN_MEM_DISCARDABLE |
                                        IMAGE_SCN_MEM_READ)))
         prev_end = reloc_rva + reloc_size
 
@@ -357,14 +360,15 @@ def build_pe(elf, subsystem, section_align=0x1000, file_align=0x200):
     characteristics = (IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_32BIT_MACHINE |
                        IMAGE_FILE_LINE_NUMS_STRIPPED |
                        IMAGE_FILE_LOCAL_SYMS_STRIPPED | IMAGE_FILE_DEBUG_STRIPPED)
-    out += struct.pack("<HHIIIHH", IMAGE_FILE_MACHINE_ARMNT, len(pe_sections),
+    out += struct.pack("<HHIIIHH", IMAGE_FILE_MACHINE_ARMTHUMB_MIXED,
+                       len(pe_sections),
                        0, 0, 0, opt_size, characteristics)
     out += struct.pack(OPT_FMT, PE32_MAGIC, 2, 0,
                        code & 0xFFFFFFFF, init & 0xFFFFFFFF, uninit & 0xFFFFFFFF,
                        entry_rva, base_of_code, base_of_data,
                        0,                                # ImageBase (reloc'd)
                        section_align, file_align,
-                       0, 0, 0, 0, 0, 0,                 # OS/image/subsys ver
+                       0, 0, 0, 0, 1, 0,                 # OS=0.0, img=0.0, subsys=1.0
                        0,                                # Win32VersionValue
                        size_of_image, size_of_headers, 0,  # sizes, checksum
                        subsystem, 0,                     # subsystem, dll chars
@@ -435,8 +439,9 @@ def verify_pe(data, expect_subsystem):
     errs = []
     if info["magic"] != PE32_MAGIC:
         errs.append("optional header magic 0x%x is not PE32" % info["magic"])
-    if info["machine"] != IMAGE_FILE_MACHINE_ARMNT:
-        errs.append("machine 0x%x is not ARMNT (0x1c4)" % info["machine"])
+    if info["machine"] != IMAGE_FILE_MACHINE_ARMTHUMB_MIXED:
+        errs.append("machine 0x%x is not EFI_IMAGE_MACHINE_ARMTHUMB_MIXED (0x1c2)"
+                    % info["machine"])
     if info["subsystem"] != expect_subsystem:
         errs.append("subsystem %d != %d" % (info["subsystem"], expect_subsystem))
     if info["image_base"] != 0:
@@ -604,8 +609,8 @@ def main(argv):
 
     if not args.quiet:
         print("elf2pe: %s -> %s" % (args.input, args.output or "(verify only)"))
-        print("  machine=ARMNT subsystem=%d entry=0x%x size_of_image=0x%x"
-              % (info["subsystem"], info["entry"], info["size_image"]))
+        print("  machine=0x%04x(ARMTHUMB) subsystem=%d entry=0x%x size_of_image=0x%x"
+              % (info["machine"], info["subsystem"], info["entry"], info["size_image"]))
         print("  sections: " + ", ".join(
             "%s@0x%x(raw %d, virt %d)" % (s["name"], s["va"], s["rawsize"],
                                            s["vsize"]) for s in info["sections"]))

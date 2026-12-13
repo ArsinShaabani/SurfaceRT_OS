@@ -11,9 +11,10 @@ dist/
 *.iso
 *.map
 
-# toolchain & downloaded proprietary firmware cache
+# toolchain, downloaded firmware cache & local recovery image
 .toolchain/
 .firmware/
+BMR/
 
 # host / python
 __pycache__/

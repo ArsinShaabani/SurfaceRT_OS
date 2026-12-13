@@ -25,7 +25,7 @@ for candidate in (os.path.join(ROOT, "scripts"),
 import fat32  # noqa: E402
 import gpt    # noqa: E402
 
-IMAGE_FILE_MACHINE_ARMNT = 0x1C4
+IMAGE_FILE_MACHINE_ARMTHUMB_MIXED = 0x1C2
 
 
 class Source:
@@ -76,11 +76,11 @@ def verify_boot_files(read_fn):
                 opt = e_lfanew + 4 + 20
                 entry = struct.unpack_from("<I", data, opt + 16)[0]
                 subsystem = struct.unpack_from("<H", data, opt + 68)[0]
-                ok = machine == IMAGE_FILE_MACHINE_ARMNT and subsystem == 10
-                detail = "ARMNT PE, subsys %d, entry 0x%x, %d bytes" % (
+                ok = machine == IMAGE_FILE_MACHINE_ARMTHUMB_MIXED and subsystem == 10
+                detail = "ARMTHUMB (0x1c2) PE, subsys %d, entry 0x%x, %d bytes" % (
                     subsystem, entry, len(data))
         failures += not check("loader at %s" % path, ok,
-                              detail if ok else "not an EFI ARMNT application")
+                              detail if ok else "not an EFI ARMTHUMB (0x1c2) application")
 
     try:
         kernel = read_fn("/SRTOS/KERNEL.ELF")

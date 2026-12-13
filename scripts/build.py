@@ -292,8 +292,9 @@ def build_boot(cross, build, jobs, verbose):
               .replace("\n", "\n    "))
 
     efi = Path(build) / "boot" / "BOOTARM.EFI"
-    if tasks or not efi.exists() or efi.stat().st_mtime < elf.stat().st_mtime:
-        run([sys.executable, str(ROOT / "tools" / "elf2pe.py"), str(elf),
+    elf2pe_py = ROOT / "tools" / "elf2pe.py"
+    if tasks or not efi.exists() or efi.stat().st_mtime < elf.stat().st_mtime or efi.stat().st_mtime < elf2pe_py.stat().st_mtime:
+        run([sys.executable, str(elf2pe_py), str(elf),
              str(efi)], quiet=not verbose)
     print("    -> %s (%d bytes)" % (efi.relative_to(ROOT), efi.stat().st_size))
     return 0
