@@ -57,6 +57,7 @@ void net_init(void);
 int net_register_device(struct net_device *nd);
 struct net_device *net_get(const char *name);
 struct net_device *net_get_index(int idx);
+struct net_device *net_default_dev(void);
 int net_if_count(void);
 void net_rx(struct net_device *nd, const u8 *frame, u32 len);
 int net_send(struct net_device *nd, const void *data, u32 len);

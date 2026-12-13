@@ -167,7 +167,34 @@ def find_artefacts(platform):
     return None
 
 
-def extract_esp_to_dir(esp_path, dest_dir, disk_img_path=None, usb_img_path=None):
+def _stage_wifi_and_cfg(dest, ssid="", pw=""):
+    """Copy cached Marvell Wi-Fi firmware into /FIRMWARE and optional /SRTOS/WIFI.CFG."""
+    added = []
+    fw_candidates = [ROOT / ".firmware", HERE / ".firmware", HERE / "firmware"]
+    for fdir in fw_candidates:
+        if not fdir.is_dir():
+            continue
+        for fname in ("sd8897.bin", "88w8797.bin"):
+            src = fdir / fname
+            if src.is_file() and src.stat().st_size >= 1024:
+                out_dir = dest / "FIRMWARE"
+                out_dir.mkdir(exist_ok=True)
+                out_f = out_dir / fname.upper()
+                if not out_f.exists() or out_f.stat().st_size != src.stat().st_size:
+                    shutil.copy2(src, out_f)
+                added.append("FIRMWARE/" + fname.upper())
+        break
+    if ssid and ssid.strip():
+        sdir = dest / "SRTOS"
+        sdir.mkdir(exist_ok=True)
+        (sdir / "WIFI.CFG").write_text("ssid=%s\npass=%s\n" % (ssid.strip(), pw),
+                                       encoding="utf-8")
+        added.append("SRTOS/WIFI.CFG")
+    return added
+
+
+def extract_esp_to_dir(esp_path, dest_dir, disk_img_path=None, usb_img_path=None,
+                       wifi_ssid="", wifi_pass=""):
     """Extract all files from esp.img (or srtos-usb.img) into dest_dir and verify SHA-256."""
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
@@ -221,6 +248,7 @@ def extract_esp_to_dir(esp_path, dest_dir, disk_img_path=None, usb_img_path=None
             shutil.copy2(src, dest / helper)
             copied.append(helper)
 
+    copied.extend(_stage_wifi_and_cfg(dest, wifi_ssid, wifi_pass))
     return copied
 
 
@@ -320,7 +348,7 @@ def run_gui():
 
     win = tk.Tk()
     win.title("SurfaceRT_OS Bootable USB Creator (Surface 2 / Surface RT)")
-    win.geometry("760x560")
+    win.geometry("780x630")
     win.configure(bg="#0d1420")
 
     style = ttk.Style()
@@ -407,6 +435,36 @@ def run_gui():
         variable=mode_var, value="raw"
     ).pack(side="left", padx=10)
 
+    ssid_var = tk.StringVar()
+    pass_var = tk.StringVar()
+    row4 = ttk.Frame(tab_usb)
+    row4.pack(fill="x", padx=14, pady=6)
+    ttk.Label(row4, text="Wi-Fi SSID (optional):").pack(side="left")
+    ttk.Entry(row4, textvariable=ssid_var, width=20).pack(side="left", padx=6)
+    ttk.Label(row4, text="Password:").pack(side="left", padx=(6, 0))
+    ttk.Entry(row4, textvariable=pass_var, width=20, show="*").pack(side="left", padx=6)
+
+    def do_fetch_fw():
+        plat = plat_var.get()
+        script = ROOT / "tools" / "fetch_wifi_firmware.py"
+        if not script.exists():
+            script = HERE / "fetch_wifi_firmware.py"
+        if not script.exists():
+            log("fetch_wifi_firmware.py not found.")
+            return
+        log("Downloading official Marvell Wi-Fi firmware for %s (kernel.org)..." % plat)
+        rc = subprocess.run([sys.executable, str(script), "--platform", plat],
+                            capture_output=True, text=True)
+        for line in (rc.stdout + "\n" + rc.stderr).splitlines():
+            if line.strip():
+                log("  " + line.strip())
+        if rc.returncode == 0:
+            log("Wi-Fi firmware cached in .firmware/ and will be bundled on USB!")
+        else:
+            messagebox.showwarning("Download Issue", "Could not fetch firmware automatically.\nCheck internet connection.")
+
+    ttk.Button(row4, text="Download Wi-Fi Firmware", command=do_fetch_fw).pack(side="right")
+
     def selected_disk():
         idx = drive_box.current()
         if idx < 0 or idx >= len(disks_cache):
@@ -456,7 +514,8 @@ def run_gui():
             target = drives[0] + "\\"
             log("Writing %s boot files to %s ..." % (plat, target))
             try:
-                copied = extract_esp_to_dir(art["esp"], target, art["disk"], art["usb"])
+                copied = extract_esp_to_dir(art["esp"], target, art["disk"], art["usb"],
+                                            ssid_var.get(), pass_var.get())
                 log("Copied & SHA-256 verified %d file(s)." % len(copied))
                 rc = verify_stick.verify_directory(target)
                 log("verify_stick: %s" % ("ALL CHECKS PASSED" if rc == 0 else "FAILED"))

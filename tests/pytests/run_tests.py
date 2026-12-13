@@ -352,6 +352,38 @@ def test_images():
             disk_bytes = f.read()
         check(gpt.verify_gpt(disk_bytes), "Disk image primary & backup GPT CRCs valid")
 
+        # Verify Wi-Fi firmware + wifi.cfg bundling and live emulator smoke test
+        fw_dir = os.path.join(tmp, "fw_cache")
+        os.makedirs(fw_dir, exist_ok=True)
+        with open(os.path.join(fw_dir, "sd8897.bin"), "wb") as f:
+            f.write(b"\x5A\xA5" * 1024)
+        rc_fw = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "scripts", "mkimage.py"),
+             "--build-dir", build, "--out", os.path.join(tmp, "fw_out"),
+             "--platform", platform, "--firmware-dir", fw_dir,
+             "--wifi-ssid", "MySurfaceWiFi", "--wifi-pass", "SecretKey99",
+             "--esp-size", str(40 * 1024 * 1024),
+             "--data-size", str(8 * 1024 * 1024),
+             "--install-size", str(64 * 1024 * 1024)],
+            capture_output=True, text=True)
+        check(rc_fw.returncode == 0, "mkimage with Wi-Fi firmware + wifi.cfg")
+        fw_esp = open(os.path.join(tmp, "fw_out", "esp.img"), "rb").read()
+        fw_rd = fat32.Fat32Reader(fw_esp)
+        check(len(fw_rd.read("/FIRMWARE/SD8897.BIN")) == 2048,
+              "ESP bundles /FIRMWARE/SD8897.BIN")
+        check(b"ssid=MySurfaceWiFi" in fw_rd.read("/SRTOS/WIFI.CFG"),
+              "ESP writes /SRTOS/WIFI.CFG")
+
+        rc_emu = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "sim", "srtos_emu.py"), "--smoke-test"],
+            capture_output=True, text=True)
+        check(rc_emu.returncode == 0, "interactive Surface 2 simulator smoke-test")
+
+        rc_chk = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "tools", "fetch_wifi_firmware.py"), "--check"],
+            capture_output=True, text=True)
+        check(rc_chk.returncode == 0, "fetch_wifi_firmware --check exits cleanly")
+
 
 def main():
     print("SurfaceRT_OS python tests\n")

@@ -12,10 +12,10 @@ survived.  Be honest with yourself about the difference before flashing a device
 | I2C (polled master) | `drivers/i2c/i2c_tegra.c` | implemented | exact 5-controller aperture table + `I2C_CONFIG_LOAD` + `i2c_scan()` |
 | PMIC (Palmas + TPS65090 / MAX77663) | `drivers/pmic/max77663.c` | implemented | `tegra114`: TI TPS65913 Palmas (`0x58`) + TPS65090 (`0x48`) on I2C-4; `tegra30`: MAX77663 (`0x3C`); power off, reboot, RTC |
 | SDHCI host (eMMC/microSD) | `drivers/block/sdmmc_tegra.c` | implemented | 8/16/32-bit MMIO, `tegra114`: eMMC `SDMMC4`, microSD `SDMMC3`, `safemode` read-only guard |
-| SDIO transport | `drivers/block/sdmmc_tegra.c` | implemented | `tegra114`: `SDMMC1` (`tegra30`: `SDMMC2`), CMD52/CMD53 for Marvell Wi-Fi |
+| SDIO transport | `drivers/block/sdmmc_tegra.c` | implemented | `tegra114`: `SDMMC1` (`tegra30`: `SDMMC2`), CMD52 (`sdio_readb`/`writeb`) + byte/block CMD53 |
 | Display controller + Backlight | `drivers/video/dc_tegra.c`, `drivers/video/fb.c` | implemented | Non-destructive `simplefb` firmware FB handover (1920x1080 / 1366x768), PWM0 + backlight GPIO control |
-| EHCI host + HID keyboard | `drivers/usb/ehci_tegra.c` | implemented | Tegra USB `CAP (+0x100)` / `OP` + `USBMODE=3` host mode, D-cache clean/invalidate around qTD/QH, HID Usage 0x07 |
-| Marvell 88W8897 / 88W8797 Wi-Fi | `drivers/net/wlan_88w8797.c` | transport + FW upload | expects `/firmware/sd8897.bin` (Surface 2) or `/firmware/88w8797.bin`; 802.11 command ring WIP |
+| EHCI host + HID + USB Net | `drivers/usb/ehci_tegra.c`, `drivers/net/usb_net.c` | implemented | Tegra USB `CAP (+0x100)` / `OP` + `USBMODE=3`, bulk/ctrl DMA, HID keyboard, RNDIS/CDC-ECM (`usb0`) |
+| Marvell 88W8897 / 88W8797 Wi-Fi | `drivers/net/wlan_88w8797.c` | implemented (`mwifiex`) | SDIO helper FW upload (`sd8897.bin`/`88w8797.bin`), HostCmd scan/PMK/assoc, TxPD/RxPD `wlan0`; needs hardware test |
 | Thermal / fuse / RTC | `drivers/misc/tegra_misc.c` | partial | `HIDREV` T30/T114 ID, Tegra SoC RTC, NCT1008 (`0x4C` on I2C-2) on `tegra114` |
 | Input core | `drivers/input/input.c` | implemented | queue, USB HID translator, GPIO button injection, shell/UI menu routing |
 

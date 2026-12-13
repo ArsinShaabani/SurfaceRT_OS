@@ -56,7 +56,7 @@ static void status_line(const char *fmt, ...)
 static void idle_screen(void)
 {
     char ipbuf[16];
-    struct net_device *nd = net_get_index(0);
+    struct net_device *nd = net_default_dev();
     u32 accent = 0x000F2A45;
 
     fb_clear(0x000C1018);

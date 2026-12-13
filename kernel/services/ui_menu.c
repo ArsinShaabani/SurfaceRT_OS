@@ -13,6 +13,7 @@
 #include <srtos/pmic.h>
 #include <srtos/mm.h>
 #include <srtos/net.h>
+#include <srtos/wlan.h>
 #include <srtos/block.h>
 #include <srtos/clock.h>
 #include <srtos/sched.h>
@@ -30,18 +31,19 @@ void disp_show_idle(void);
 
 static volatile int g_menu_open;
 static int g_sel;
-static int g_view; /* 0=main, 1=dashboard, 2=diag, 3=power */
+static int g_view; /* 0=main, 1=dashboard, 2=diag, 3=power, 4=wifi */
 
-#define MENU_ITEMS 7
+#define MENU_ITEMS 8
 
 static const char *menu_labels[MENU_ITEMS] = {
     "1. System & Hardware Dashboard",
-    "2. Wireless Display Sink (SRDP/1)",
-    "3. Run Hardware & Network Diagnostics",
-    "4. Backlight Brightness",
-    "5. Toggle Dual-Boot Next Target",
-    "6. Exit to Framebuffer Console",
-    "7. Reboot / Power Off",
+    "2. Wi-Fi & Network Manager (wlan0 / usb0)",
+    "3. Wireless Display Sink (SRDP/1)",
+    "4. Run Hardware & Network Diagnostics",
+    "5. Backlight Brightness",
+    "6. Toggle Dual-Boot Next Target",
+    "7. Exit to Framebuffer Console",
+    "8. Reboot / Power Off",
 };
 
 void ui_menu_open(void)
@@ -144,10 +146,14 @@ static void draw_main_menu(void)
         u32 fg = (i == g_sel) ? 0x00FFFFFF : 0x00B0C4D8;
         char label[96];
 
-        if (i == 3) {
+        if (i == 1) {
+            snprintf(label, sizeof(label), "%s  [%s]", menu_labels[i],
+                     wlan_is_connected() ? wlan_connected_ssid()
+                     : (wlan_is_ready() ? "ready" : "offline"));
+        } else if (i == 4) {
             snprintf(label, sizeof(label), "%s  [%d%%]", menu_labels[i],
                      fb_get_backlight());
-        } else if (i == 4) {
+        } else if (i == 5) {
             snprintf(label, sizeof(label), "%s  [current: %s]", menu_labels[i],
                      boot_target);
         } else {
@@ -166,7 +172,7 @@ static void draw_dashboard(void)
     char line[128], ip[16];
     int bc = 0, cc = 0, temp_ok;
     size_t h_used = 0, h_peak = 0, h_tot = 0;
-    struct net_device *nd = net_get_index(0);
+    struct net_device *nd = net_default_dev();
     u32 y = 88;
 
     draw_header("System & Hardware Dashboard");
@@ -256,6 +262,66 @@ static void draw_diagnostics(void)
     draw_footer("Press Windows Key to return to Menu");
 }
 
+static void draw_wifi_manager(int do_scan)
+{
+    char line[128], ip[16];
+    struct net_device *wdev = net_get("wlan0");
+    struct net_device *udev = net_get("usb0");
+    u32 y = 88;
+    int n, i;
+
+    draw_header("Wi-Fi & USB Network Manager");
+    snprintf(line, sizeof(line), "Radio     : %s | Firmware: %s | Connected: %s",
+             PLATFORM_WIFI_NAME, wlan_is_ready() ? "ACTIVE" : "missing/unloaded",
+             wlan_is_connected() ? wlan_connected_ssid() : "no");
+    fb_draw_text(32, y, line, 0x00FFFFFF, 0, 2); y += 28;
+
+    if (wdev) {
+        ip_to_str(wdev->ip, ip);
+        snprintf(line, sizeof(line), "wlan0     : UP  ip=%s  mac=%02x:%02x:%02x:%02x:%02x:%02x",
+                 ip, wdev->mac[0], wdev->mac[1], wdev->mac[2],
+                 wdev->mac[3], wdev->mac[4], wdev->mac[5]);
+        fb_draw_text(32, y, line, 0x0080F0C0, 0, 2);
+    } else {
+        fb_draw_text(32, y, "wlan0     : not registered (check /firmware/sd8897.bin)",
+                     0x00FFC060, 0, 2);
+    }
+    y += 28;
+
+    if (udev) {
+        ip_to_str(udev->ip, ip);
+        snprintf(line, sizeof(line), "usb0      : UP  ip=%s (USB RNDIS/ECM Tethering)", ip);
+        fb_draw_text(32, y, line, 0x0080F0C0, 0, 2);
+    } else {
+        fb_draw_text(32, y, "usb0      : plug phone (USB Tethering) or USB-Eth adapter",
+                     0x00A0B8D0, 0, 2);
+    }
+    y += 36;
+
+    if (do_scan && wlan_is_ready()) {
+        fb_draw_text(32, y, "Scanning 2.4 GHz channels...", 0x0060E0FF, 0, 2);
+        (void)wlan_scan(0, 0);
+        fb_fill_rect(32, y, 500, 24, 0x000B111A);
+    }
+
+    n = wlan_bss_count();
+    snprintf(line, sizeof(line), "Nearby Access Points (%d):", n);
+    fb_draw_text(32, y, line, 0x00B8CCE0, 0, 2); y += 26;
+    for (i = 0; i < n && i < 6; i++) {
+        const struct wlan_bss *b = wlan_get_bss(i);
+        if (!b) break;
+        snprintf(line, sizeof(line), "  %-22s ch=%2u  %4d dBm  %s",
+                 b->ssid[0] ? b->ssid : "<hidden>", b->channel, b->rssi,
+                 b->security == WLAN_SEC_WPA2_PSK ? "WPA2" : "OPEN");
+        fb_draw_text(32, y, line, 0x00E0F0FF, 0, 2); y += 24;
+    }
+    if (n == 0) {
+        fb_draw_text(32, y, "  (No APs scanned yet; shell: wifi scan | wifi connect <ssid> <pass>)",
+                     0x0090A8C0, 0, 1);
+    }
+    draw_footer("Shell: wifi scan / wifi connect <ssid> [pass] | Any Button = Back");
+}
+
 static void toggle_boot_target(void)
 {
     char cur[16] = "srtos", nxt[16];
@@ -285,14 +351,18 @@ static void handle_select(void)
         draw_dashboard();
         break;
     case 1:
+        g_view = 4;
+        draw_wifi_manager(wlan_is_ready());
+        break;
+    case 2:
         g_menu_open = 0;
         disp_show_idle();
         break;
-    case 2:
+    case 3:
         g_view = 2;
         draw_diagnostics();
         break;
-    case 3: {
+    case 4: {
         int b = fb_get_backlight() + 20;
         if (b > 100) {
             b = 20;
@@ -301,17 +371,17 @@ static void handle_select(void)
         draw_main_menu();
         break;
     }
-    case 4:
+    case 5:
         toggle_boot_target();
         draw_main_menu();
         break;
-    case 5:
+    case 6:
         g_menu_open = 0;
         fb_console_set_enabled(1);
         fb_console_clear();
         printk("SurfaceRT_OS shell console active.\n");
         break;
-    case 6:
+    case 7:
         g_view = 3;
         draw_header("Power Options");
         fb_draw_text(40, 120, "Vol-Up   : Reboot tablet", 0x00FFFFFF, 0, 2);

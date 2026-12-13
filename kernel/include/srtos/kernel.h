@@ -7,8 +7,8 @@
 #include <srtos/bootinfo.h>
 
 #define SRTOS_NAME "SurfaceRT_OS"
-#define SRTOS_VERSION "1.1.0"
-#define SRTOS_CODENAME "Tegra Sink"
+#define SRTOS_VERSION "1.2.0"
+#define SRTOS_CODENAME "Tegra Wi-Fi + Sink"
 
 enum log_level {
     LOG_EMERG = 0,

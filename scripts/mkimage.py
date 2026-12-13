@@ -85,7 +85,8 @@ def mount_into(image, start_lba, partition_image):
     image[off:end] = partition_image
 
 
-def build_esp(build_dir, size, loader, kernel, modules, platform=DEFAULT_PLATFORM):
+def build_esp(build_dir, size, loader, kernel, modules, platform=DEFAULT_PLATFORM,
+              firmware_dir=None, wifi_ssid="", wifi_pass=""):
     fs = fat32.Fat32Builder(size, cluster_bytes=512, label="SRTOSESP")
     fs.mkdir("/EFI/BOOT")
     fs.add_file("/EFI/BOOT/BOOTARM.EFI", loader)
@@ -99,9 +100,35 @@ def build_esp(build_dir, size, loader, kernel, modules, platform=DEFAULT_PLATFOR
                 ("%s\n%s\n%s\n%s\n" %
                  (platform, soc["board"], soc["soc"], soc["cpu"])).encode())
     fs.add_file("/SRTOS/DEFAULT", b"srtos".ljust(16, b"\x00"))
-    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 1.1.0 (Tegra Sink)\n"
+    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 1.2.0 (Tegra Wi-Fi + Sink)\n"
                                    "built %s\n" % time.strftime("%Y-%m-%d %H:%M:%S")
                                    ).encode())
+
+    fw_dir = Path(firmware_dir) if firmware_dir else (ROOT / ".firmware")
+    ssid = wifi_ssid.strip()
+    pw = wifi_pass
+    if not ssid and (fw_dir / "wifi.cfg").exists():
+        for line in (fw_dir / "wifi.cfg").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("ssid="):
+                ssid = line[5:].strip()
+            elif line.startswith("pass="):
+                pw = line[5:].strip()
+    if ssid:
+        fs.add_file("/SRTOS/WIFI.CFG", ("ssid=%s\npass=%s\n" % (ssid, pw)).encode("utf-8"))
+
+    fw_files = []
+    if fw_dir.is_dir():
+        for fname in ("sd8897.bin", "88w8797.bin"):
+            p = fw_dir / fname
+            if p.is_file() and p.stat().st_size >= 1024:
+                fw_files.append((fname.upper(), p.read_bytes()))
+    if fw_files:
+        fs.mkdir("/FIRMWARE")
+        for fat_name, blob in fw_files:
+            fs.add_file("/FIRMWARE/%s" % fat_name, blob)
+            print("mkimage: bundled Wi-Fi firmware /FIRMWARE/%s (%d KiB)" % (
+                fat_name, len(blob) // 1024))
+
     fs.mkdir("/SERVICES")
     for name, data in modules.items():
         fs.add_file("/SERVICES/%s" % name, data)
@@ -133,6 +160,9 @@ def emit_usb_package(out_dir, platform, image_path):
     for name in ("flash-windows.ps1", "flash-linux.sh", "device-check.ps1",
                  "install-esp.ps1", "verify_stick.py", "srtos_usb_creator.py"):
         shutil.copy2(ROOT / "tools" / "usb" / name, pkg / name)
+    if (ROOT / "tools" / "fetch_wifi_firmware.py").exists():
+        shutil.copy2(ROOT / "tools" / "fetch_wifi_firmware.py",
+                     pkg / "fetch_wifi_firmware.py")
     shutil.copy2(ROOT / "create-usb.cmd", pkg / "create-usb.cmd")
     (pkg / "scripts").mkdir(exist_ok=True)
     for name in ("fat32.py", "gpt.py", "platforms.py"):
@@ -187,6 +217,10 @@ def main(argv=None):
     ap.add_argument("--platform", default=DEFAULT_PLATFORM,
                     choices=sorted(PLATFORMS),
                     help="board this image is built for")
+    ap.add_argument("--firmware-dir", default=str(ROOT / ".firmware"),
+                    help="optional folder holding sd8897.bin / 88w8797.bin")
+    ap.add_argument("--wifi-ssid", default="", help="default Wi-Fi SSID to save in /SRTOS/WIFI.CFG")
+    ap.add_argument("--wifi-pass", default="", help="default Wi-Fi passphrase for /SRTOS/WIFI.CFG")
     args = ap.parse_args(argv)
 
     loader_path = os.path.join(args.build_dir, "boot", "BOOTARM.EFI")
@@ -221,7 +255,8 @@ def main(argv=None):
     print("mkimage: %s (%s)" % (soc["board"], soc["soc"]))
     print("mkimage: ESP %d MiB" % (args.esp_size // MIB))
     esp = build_esp(args.build_dir, args.esp_size, loader, kernel, modules,
-                    args.platform)
+                    args.platform, firmware_dir=args.firmware_dir,
+                    wifi_ssid=args.wifi_ssid, wifi_pass=args.wifi_pass)
     if len(esp) != args.esp_size:
         print("mkimage: ESP size mismatch", file=sys.stderr)
         return 1

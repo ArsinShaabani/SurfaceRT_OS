@@ -79,8 +79,10 @@ python3 host/srdisplay/sender.py --host <IP تبلت> --stats
 روی **ویندوز** (بدون WSL، فقط پایتون ۳ لازم است):
 
 ```bat
+py tools\fetch_wifi_firmware.py --platform all    :: دانلود فیرمور رسمی وای‌فای Marvell از kernel.org
 build.cmd                                        :: پیش‌فرض: Surface 2 / «Surface RT 2» (Tegra 4)
 build.cmd -UsbPackage                            :: خروجی کامل + ابزار ساخت فلش بوتیبل ساده
+run-sim.cmd                                      :: اجرای شبیه‌ساز گرافیکی زنده Surface 2 + وای‌فای + SRDP
 py scripts\build.py all --platform tegra30 --out dist\tegra30
                                                  :: برای Surface RT (Tegra 3)
 :: ابزار گرافیکی/CLI ساخت فلش روی ویندوز:
@@ -229,7 +231,13 @@ native 1920x1080 (Surface 2) or 1366x768 (Surface RT).  Loss only costs the affe
 keyframe when it drops one.  Protocol: `docs/PROTOCOL.md`; usage and tuning:
 `docs/WIRELESS-DISPLAY.md`.
 
-You can try the whole pipeline with no tablet at all:
+You can also try the whole pipeline interactively with no tablet at all using either the desktop Surface 2 GUI simulator or the headless UDP sink:
+
+```bat
+run-sim.cmd
+```
+
+or headless C sink:
 
 ```sh
 make sim

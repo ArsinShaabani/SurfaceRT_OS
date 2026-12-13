@@ -19,6 +19,7 @@
 #define HEAP_PAGES 4096u /* 16 MiB kernel heap */
 
 void ui_menu_thread(void *arg);
+void platform_post_mount_init(void);
 
 static void banner(const struct srt_bootinfo *bi)
 {
@@ -85,6 +86,7 @@ void kmain(const struct srt_bootinfo *bi)
     platform_mount_root();
 
     sched_init();
+    platform_post_mount_init();
     svc_manager_init();
 
     thread_create("shell", (void (*)(void *))shell_thread_main, 0, 12288);

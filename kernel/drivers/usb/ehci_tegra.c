@@ -18,6 +18,7 @@
 #include <srtos/string.h>
 #include <srtos/gpio.h>
 #include <srtos/soc.h>
+#include <srtos/usb.h>
 
 #define USB_TIMEOUT_MS 200u
 #define TEGRA_EHCI_USBMODE 0x68u
@@ -45,11 +46,14 @@ static uptr g_cap_base;
 static uptr g_op_base;
 static struct qh *g_async_head;
 static struct qh *g_ep0_qh;
+static struct qh *g_bulk_qh;
 static struct qtd *g_qtd;
 static u8 *g_dma;
 static int g_usb_ready;
 static int g_kbd_addr = -1;
 static int g_kbd_ep, g_kbd_mps, g_kbd_iface;
+static struct usb_net_info g_net_info;
+static int g_dev0_mps = 64;
 
 static inline u32 usb_rd(u32 op_off)
 {
@@ -106,20 +110,26 @@ static int usb_build_lists(void)
     if (!g_async_head) {
         g_async_head = (struct qh *)pmm_alloc_zeroed(1);
         g_ep0_qh = (struct qh *)pmm_alloc_zeroed(1);
+        g_bulk_qh = (struct qh *)pmm_alloc_zeroed(1);
         g_qtd = (struct qtd *)pmm_alloc_zeroed(1);
         g_dma = (u8 *)pmm_alloc_zeroed(1);
     }
-    if (!g_async_head || !g_ep0_qh || !g_qtd || !g_dma) {
+    if (!g_async_head || !g_ep0_qh || !g_bulk_qh || !g_qtd || !g_dma) {
         return -1;
     }
 
     memset(g_async_head, 0, sizeof(*g_async_head));
     memset(g_ep0_qh, 0, sizeof(*g_ep0_qh));
+    memset(g_bulk_qh, 0, sizeof(*g_bulk_qh));
 
     /* Circular async schedule: g_async_head (H-bit) -> g_ep0_qh -> g_async_head */
     g_ep0_qh->horiz_link = (u32)(uptr)g_async_head | BIT(1);
     g_ep0_qh->next_qtd = 1u;
     g_ep0_qh->alt_qtd = 1u;
+
+    g_bulk_qh->horiz_link = (u32)(uptr)g_async_head | BIT(1);
+    g_bulk_qh->next_qtd = 1u;
+    g_bulk_qh->alt_qtd = 1u;
 
     g_async_head->horiz_link = (u32)(uptr)g_ep0_qh | BIT(1);
     g_async_head->ep_char = BIT(15) | (64u << 16) | (2u << 12); /* H=1, HS */
@@ -296,10 +306,14 @@ static int usb_set_config(int addr, int mps, u8 config)
     return usb_control(addr, mps, 0x00, 9, config, 0, 0, 0);
 }
 
-static void usb_scan_configuration(int addr, int mps, const u8 *cfg, u32 len)
+static int usb_scan_configuration(int addr, int mps, const u8 *cfg, u32 len)
 {
     u32 pos = 0;
-    int iface = -1;
+    int iface = -1, alt = 0, cls = -1, sub = -1, proto = -1;
+    int net_ctrl_iface = -1, net_proto = USB_NET_NONE;
+    int net_data_iface = -1, net_data_alt = 0;
+    u8 net_in = 0, net_out = 0;
+    u16 net_in_mps = 512, net_out_mps = 512;
 
     while (pos + 2 <= len) {
         u8 dlen = cfg[pos];
@@ -311,13 +325,28 @@ static void usb_scan_configuration(int addr, int mps, const u8 *cfg, u32 len)
             const struct usb_iface_desc *ifd =
                 (const struct usb_iface_desc *)(cfg + pos);
             iface = ifd->number;
-            if (ifd->cls == 3) {
-                pr_info("usb: HID interface %d (proto %d)\n", ifd->number,
-                        ifd->proto);
+            alt = ifd->alt;
+            cls = ifd->cls;
+            sub = ifd->sub;
+            proto = ifd->proto;
+            if (cls == 3) {
+                pr_info("usb: HID interface %d (proto %d)\n", iface, proto);
+            } else if ((cls == 0xE0 && sub == 0x01 && proto == 0x03) ||
+                       (cls == 0x02 && sub == 0x02 && proto == 0xFF)) {
+                net_ctrl_iface = iface;
+                net_proto = USB_NET_RNDIS;
+            } else if (cls == 0x02 && sub == 0x06) {
+                net_ctrl_iface = iface;
+                net_proto = USB_NET_ECM;
+            } else if (cls == 0x0A && net_proto != USB_NET_NONE &&
+                       ifd->endpoints >= 2) {
+                net_data_iface = iface;
+                net_data_alt = alt;
             }
         } else if (dtype == 5 && pos + 7 <= len) {
             const struct usb_ep_desc *ep = (const struct usb_ep_desc *)(cfg + pos);
-            if ((ep->attributes & 0x03) == 3 && g_kbd_addr < 0 && iface >= 0) {
+            if ((ep->attributes & 0x03) == 3 && cls == 3 && g_kbd_addr < 0 &&
+                iface >= 0) {
                 g_kbd_addr = addr;
                 g_kbd_ep = ep->address;
                 g_kbd_mps = ep->max_packet;
@@ -325,10 +354,36 @@ static void usb_scan_configuration(int addr, int mps, const u8 *cfg, u32 len)
                 (void)mps;
                 pr_info("usb: HID ep 0x%02x (%u B, %u ms)\n",
                         ep->address, ep->max_packet, ep->interval);
+            } else if ((ep->attributes & 0x03) == 2 &&
+                       (cls == 0x0A || net_proto != USB_NET_NONE)) {
+                if (ep->address & 0x80u) {
+                    net_in = ep->address;
+                    net_in_mps = ep->max_packet ? ep->max_packet : 512u;
+                } else {
+                    net_out = ep->address;
+                    net_out_mps = ep->max_packet ? ep->max_packet : 512u;
+                }
             }
         }
         pos += dlen;
     }
+
+    if (net_proto != USB_NET_NONE && net_in && net_out) {
+        g_net_info.present = 1;
+        g_net_info.proto = net_proto;
+        g_net_info.dev_addr = addr;
+        g_net_info.ctrl_iface = net_ctrl_iface;
+        g_net_info.data_iface = net_data_iface >= 0 ? net_data_iface : net_ctrl_iface;
+        g_net_info.data_alt = net_data_alt;
+        g_net_info.ep_in = net_in;
+        g_net_info.ep_in_mps = net_in_mps;
+        g_net_info.ep_out = net_out;
+        g_net_info.ep_out_mps = net_out_mps;
+        pr_info("usb: detected %s adapter (ep in=0x%02x out=0x%02x)\n",
+                net_proto == USB_NET_RNDIS ? "RNDIS" : "CDC-ECM",
+                net_in, net_out);
+    }
+    return 0;
 }
 
 static int usb_enumerate_port(int port)
@@ -352,6 +407,9 @@ static int usb_enumerate_port(int port)
     if (usb_get_descriptor(0, mps, 1, 0, &dev, sizeof(dev)) != 0) {
         return -1;
     }
+    g_dev0_mps = mps;
+    g_net_info.vendor_id = dev.vendor;
+    g_net_info.product_id = dev.product;
     pr_info("usb: device %04x:%04x class %u on port %d (mps %d)\n",
             dev.vendor, dev.product, dev.cls, port, mps);
     if (usb_set_address(1, mps) != 0) {
@@ -432,4 +490,66 @@ int usb_init(void)
     }
     pr_info("usb: EHCI host ready @ 0x%08x\n", (u32)(g_cap_base - TEGRA_USB_CAP_OFFSET));
     return 0;
+}
+
+int usb_control_xfer(int addr, int mps, u8 request_type, u8 request,
+                     u16 value, u16 index, void *data, u16 len)
+{
+    if (!g_usb_ready) {
+        return -1;
+    }
+    return usb_control(addr, mps ? mps : g_dev0_mps, request_type, request,
+                       value, index, data, len);
+}
+
+int usb_bulk_xfer(int addr, int ep, int mps, int in, void *buf, u32 len,
+                  u8 *toggle)
+{
+    u8 *stage = g_dma + 512u;
+    struct qtd *q = &g_qtd[3];
+    u32 xfer_len = len > 2048u ? 2048u : len;
+    u32 rem;
+    int t = (toggle && *toggle) ? 1 : 0;
+
+    if (!g_usb_ready || !g_ep0_qh || !g_qtd || !g_dma || !buf || !xfer_len) {
+        return -1;
+    }
+    if (!in) {
+        memcpy(stage, buf, xfer_len);
+    }
+    dcache_clean_invalidate_range((uptr)stage, (uptr)stage + xfer_len);
+    qtd_init(q, in ? QTD_PID_IN : QTD_PID_OUT, xfer_len, stage, 1, t);
+    dcache_clean_range((uptr)q, (uptr)q + sizeof(*q));
+
+    g_ep0_qh->horiz_link = (u32)(uptr)g_async_head | BIT(1);
+    g_ep0_qh->ep_char = ((u32)(mps ? mps : 512) << 16) | BIT(14) | (2u << 12) |
+                        ((u32)(ep & 0x0Fu) << 8) | ((u32)addr & 0x7Fu);
+    g_ep0_qh->ep_cap = (1u << 30);
+    g_ep0_qh->cur_qtd = 0;
+    g_ep0_qh->next_qtd = (u32)(uptr)q;
+    g_ep0_qh->alt_qtd = 1u;
+    g_ep0_qh->token = 0;
+    dcache_clean_range((uptr)g_ep0_qh, (uptr)g_ep0_qh + 64u);
+
+    if (qh_wait_idle(60u) != 0) {
+        return -1;
+    }
+    if (g_ep0_qh->token & QTD_STATUS_HALTED) {
+        return -1;
+    }
+    if (toggle) {
+        *toggle = (u8)((g_ep0_qh->token >> 31) & 1u);
+    }
+    rem = (g_ep0_qh->token >> 16) & 0x7FFFu;
+    xfer_len = (rem <= xfer_len) ? (xfer_len - rem) : 0u;
+    if (in && xfer_len) {
+        dcache_invalidate_range((uptr)stage, (uptr)stage + xfer_len);
+        memcpy(buf, stage, xfer_len);
+    }
+    return (int)xfer_len;
+}
+
+const struct usb_net_info *usb_get_net_info(void)
+{
+    return g_net_info.present ? &g_net_info : 0;
 }

@@ -11,6 +11,7 @@
 #include <srtos/fs.h>
 #include <srtos/block.h>
 #include <srtos/net.h>
+#include <srtos/wlan.h>
 #include <srtos/fb.h>
 #include <srtos/svc.h>
 #include <srtos/gpio.h>
@@ -174,7 +175,7 @@ static int cmd_hexdump(int argc, char **argv)
 static int cmd_net(int argc, char **argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "ip")) {
-        struct net_device *nd = net_get_index(0);
+        struct net_device *nd = net_default_dev();
         if (!nd || argc < 3) {
             printk("usage: net ip <a.b.c.d> [mask] [gw]\n");
             return -1;
@@ -186,10 +187,43 @@ static int cmd_net(int argc, char **argv)
         return 0;
     }
     if (argc >= 2 && !strcmp(argv[1], "dhcp")) {
-        dhcp_start(net_get_index(0));
+        dhcp_start(net_default_dev());
         return 0;
     }
     net_dump();
+    return 0;
+}
+
+static int cmd_wifi(int argc, char **argv)
+{
+    if (argc >= 2 && !strcmp(argv[1], "scan")) {
+        struct wlan_bss bss[WLAN_MAX_BSS];
+        int n = wlan_scan(bss, WLAN_MAX_BSS), i;
+        if (n < 0) {
+            printk("wifi: radio/firmware not ready (run 'wifi reload' or check /firmware)\n");
+            return -1;
+        }
+        printk("wifi: %d network(s) found:\n", n);
+        for (i = 0; i < n; i++) {
+            printk("  %-24s ch=%-2u rssi=%4d dBm  %s\n",
+                   bss[i].ssid[0] ? bss[i].ssid : "<hidden>", bss[i].channel,
+                   bss[i].rssi,
+                   bss[i].security == WLAN_SEC_WPA2_PSK ? "WPA2-PSK"
+                   : (bss[i].security == WLAN_SEC_WEP ? "WEP" : "OPEN"));
+        }
+        return 0;
+    }
+    if (argc >= 3 && !strcmp(argv[1], "connect")) {
+        return wlan_connect(argv[2], argc > 3 ? argv[3] : "");
+    }
+    if (argc >= 2 && !strcmp(argv[1], "disconnect")) {
+        return wlan_disconnect();
+    }
+    if (argc >= 2 && !strcmp(argv[1], "reload")) {
+        return wlan_reload();
+    }
+    wlan_dump();
+    printk("usage: wifi [status|scan|connect <ssid> [pass]|disconnect|reload]\n");
     return 0;
 }
 
@@ -531,6 +565,7 @@ const struct command __shell_commands_start[] __section(".shell_cmds") = {
     CMD(cat,       "print a file"),
     CMD(hexdump,   "hex dump a file"),
     CMD(net,       "network status / net ip / net dhcp"),
+    CMD(wifi,      "Wi-Fi (status|scan|connect <ssid> [pass]|disconnect|reload)"),
     CMD(ping,      "send ICMP echo request"),
     CMD(disp,      "wireless display sink (start|stop|idle|status|test)"),
     CMD(svc,       "services and loadable modules"),

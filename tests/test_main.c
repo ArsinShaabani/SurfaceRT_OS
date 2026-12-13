@@ -17,6 +17,8 @@
 #include <srtos/arch.h>
 #include <srtos/input.h>
 #include <srtos/net.h>
+#include <srtos/wlan.h>
+#include <srtos/usb.h>
 #include "../boot/elfload.h"
 #include "../boot/efi.h"
 
@@ -526,6 +528,86 @@ static void test_net_and_hid(void)
     CHECK_EQ(input_hid_translate(0x28, 0x00), '\r');
 }
 
+static void test_wifi_and_rndis(void)
+{
+    u8 buf[512];
+    struct wlan_bss bss[2];
+    static const u8 eth[60] = {
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0x02, 0x53, 0x52, 0x54, 0x11, 0x04,
+        0x08, 0x06
+    };
+    const u8 *out_eth = 0;
+    u32 n, out_len = 0;
+
+    printf("mwifiex wifi & rndis codecs\n");
+
+    n = mwifiex_build_scan_cmd(buf, 7, "SurfaceLab");
+    CHECK(n > 90);
+    CHECK_EQ(buf[0] | (buf[1] << 8), n);
+    CHECK_EQ(buf[2] | (buf[3] << 8), 1u);       /* MWIFIEX_TYPE_CMD */
+    CHECK_EQ(buf[4] | (buf[5] << 8), 0x0006u);  /* CMD_802_11_SCAN */
+    CHECK_EQ(buf[8] | (buf[9] << 8), 7u);       /* seq */
+
+    n = mwifiex_build_pmk_cmd(buf, 8, "SurfaceLab", "passphrase123");
+    CHECK(n > 30);
+    CHECK_EQ(buf[4] | (buf[5] << 8), 0x00C4u);  /* CMD_SUPPLICANT_PMK */
+
+    memset(bss, 0, sizeof(bss));
+    bss[0].bssid[0] = 0xAA; bss[0].bssid[5] = 0xBB;
+    strcpy(bss[0].ssid, "SurfaceLab");
+    bss[0].channel = 6;
+    bss[0].cap_info = 0x0411;
+    bss[0].security = WLAN_SEC_WPA2_PSK;
+    bss[0].rsn_ie[0] = 0x01; bss[0].rsn_ie[1] = 0x00;
+    bss[0].rsn_len = 4;
+    n = mwifiex_build_assoc_cmd(buf, 9, &bss[0]);
+    CHECK(n > 45);
+    CHECK_EQ(buf[4] | (buf[5] << 8), 0x0012u);  /* CMD_802_11_ASSOCIATE */
+
+    /* Build synthetic scan response matching Marvell firmware layout */
+    {
+        u8 rsp[128];
+        u8 *p = rsp;
+        memset(rsp, 0, sizeof(rsp));
+        p[0] = 0x06; p[1] = 0x80;               /* CMD_802_11_SCAN | RET */
+        p[8] = 38; p[9] = 0; p[10] = 1;         /* 38 desc bytes, 1 set */
+        p[11] = 36; p[12] = 0;                  /* entry_len = 36 */
+        p[13] = 0xD8; p[18] = 0x42;             /* bssid */
+        p[19] = 48;                             /* rssi = -48 dBm */
+        p[30] = 0x11; p[31] = 0x04;             /* cap_info */
+        /* SSID IE (0), len 6, "HomeWi" */
+        p[32] = 0; p[33] = 6; memcpy(p + 34, "HomeWi", 6);
+        /* DS IE (3), len 1, ch 11 */
+        p[40] = 3; p[41] = 1; p[42] = 11;
+        /* RSN IE (48), len 4 */
+        p[43] = 48; p[44] = 4; p[45] = 1; p[46] = 0;
+        p[2] = 49; p[3] = 0;
+        CHECK_EQ(mwifiex_parse_scan_rsp(rsp, 49, bss, 2), 1);
+        CHECK_EQ(strcmp(bss[0].ssid, "HomeWi"), 0);
+        CHECK_EQ(bss[0].channel, 11);
+        CHECK_EQ(bss[0].rssi, -48);
+        CHECK_EQ(bss[0].security, WLAN_SEC_WPA2_PSK);
+    }
+
+    n = mwifiex_encap_txpd(buf, sizeof(buf), eth, sizeof(eth));
+    CHECK_EQ(n, 24u + sizeof(eth));
+    CHECK_EQ(buf[2] | (buf[3] << 8), 0u);       /* MWIFIEX_TYPE_DATA */
+    CHECK_EQ(mwifiex_decap_rxpd(buf, n, &out_eth, &out_len), 0);
+    CHECK_EQ(out_len, sizeof(eth));
+    CHECK_EQ(memcmp(out_eth, eth, sizeof(eth)), 0);
+
+    n = rndis_build_init_msg(buf, sizeof(buf), 1u);
+    CHECK_EQ(n, 24u);
+    n = rndis_build_set_filter_msg(buf, sizeof(buf), 2u, 0x0Bu);
+    CHECK_EQ(n, 32u);
+    n = rndis_encap_packet(buf, sizeof(buf), eth, sizeof(eth));
+    CHECK_EQ(n, 44u + sizeof(eth));
+    CHECK_EQ(rndis_decap_packet(buf, n, &out_eth, &out_len), 0);
+    CHECK_EQ(out_len, sizeof(eth));
+    CHECK_EQ(memcmp(out_eth, eth, sizeof(eth)), 0);
+}
+
 int main(int argc, char **argv)
 {
     const char *kernel = (argc > 1) ? argv[1] : "../build/kernel/KERNEL.ELF";
@@ -540,6 +622,7 @@ int main(int argc, char **argv)
     test_sd_csd();
     test_efi_and_cache();
     test_net_and_hid();
+    test_wifi_and_rndis();
     test_elfload(kernel);
 
     printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);

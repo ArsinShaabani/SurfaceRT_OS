@@ -11,8 +11,9 @@ dist/
 *.iso
 *.map
 
-# toolchain cache
+# toolchain & downloaded proprietary firmware cache
 .toolchain/
+.firmware/
 
 # host / python
 __pycache__/

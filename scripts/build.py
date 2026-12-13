@@ -439,6 +439,8 @@ def build_tests(build, verbose, host_cc=None, run_tests=True):
                ROOT / "kernel" / "services" / "srdp_core.c",
                ROOT / "kernel" / "arch" / "arm" / "cache.c",
                ROOT / "kernel" / "drivers" / "input" / "input.c",
+               ROOT / "kernel" / "drivers" / "net" / "wlan_88w8797.c",
+               ROOT / "kernel" / "drivers" / "net" / "usb_net.c",
                ROOT / "kernel" / "net" / "net.c",
                ROOT / "boot" / "elfload.c"]
     extra_libs = ["-lws2_32"] if (IS_WINDOWS and "cl" not in Path(cc).name.lower()) else []

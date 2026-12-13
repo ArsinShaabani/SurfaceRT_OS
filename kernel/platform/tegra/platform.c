@@ -87,7 +87,6 @@ static int probe_display(struct driver *d)
 static int probe_usb(struct driver *d) { (void)d; return usb_init(); }
 static int probe_input(struct driver *d) { (void)d; return input_init(); }
 static int probe_net(struct driver *d) { (void)d; net_init(); return 0; }
-static int probe_wlan(struct driver *d) { (void)d; return wlan_init(); }
 
 static struct driver board_drivers[] = {
     { .name = "tegra-gpio", .cls = DRV_GPIO, .probe = probe_gpio },
@@ -100,7 +99,6 @@ static struct driver board_drivers[] = {
     { .name = "ehci", .cls = DRV_USB, .probe = probe_usb },
     { .name = "input-core", .cls = DRV_INPUT, .probe = probe_input },
     { .name = "net-core", .cls = DRV_NET, .probe = probe_net },
-    { .name = PLATFORM_WIFI_NAME, .cls = DRV_WLAN, .probe = probe_wlan },
 };
 
 void platform_init(void)
@@ -132,6 +130,16 @@ void platform_mount_root(void)
     } else {
         pr_warn("platform: no FAT32 partition found (is the ESP intact?)\n");
     }
+}
+
+void platform_post_mount_init(void)
+{
+    int usb_net_init(void);
+    /* Called after root FAT32 is mounted and scheduler is initialized, so
+     * wlan0 can load /firmware/sd8897.bin + /srtos/wifi.cfg and usb0 can
+     * register backup CDC-ECM / RNDIS USB tethering. */
+    (void)wlan_init();
+    (void)usb_net_init();
 }
 
 void platform_dump(void)

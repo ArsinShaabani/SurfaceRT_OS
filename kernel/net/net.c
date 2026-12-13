@@ -214,6 +214,17 @@ struct net_device *net_get_index(int idx)
     return (idx >= 0 && idx < nr_devices) ? devices[idx] : 0;
 }
 
+struct net_device *net_default_dev(void)
+{
+    int i;
+    for (i = 0; i < nr_devices; i++) {
+        if (strcmp(devices[i]->name, "lo0") != 0) {
+            return devices[i];
+        }
+    }
+    return nr_devices > 0 ? devices[0] : 0;
+}
+
 int net_if_count(void)
 {
     return nr_devices;
