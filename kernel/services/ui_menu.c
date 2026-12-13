@@ -29,6 +29,8 @@ int thermal_read_mc(int *board_c, int *cpu_c);
 u32 tegra_chip_id(void);
 u32 tegra_rtc_read(void);
 void disp_show_idle(void);
+const char *usb_status_str(void);
+const char *touch_status_str(void);
 
 static volatile int g_menu_open;
 static int g_sel;
@@ -255,7 +257,12 @@ static void draw_diagnostics(void)
         y += 28;
     }
 
-    y += 16;
+    snprintf(line, sizeof(line), "USB  : %s", usb_status_str());
+    fb_draw_text(32, y, line, 0x0080E0FF, 0, 2); y += 26;
+    snprintf(line, sizeof(line), "Touch: %s", touch_status_str());
+    fb_draw_text(32, y, line, 0x0080E0FF, 0, 2); y += 28;
+
+    y += 10;
     for (int i = 0; i < 12; i++) {
         fb_fill_rect(32 + (u32)i * 48u, y, 42, 36,
                      FB_RGB(i * 21, 255 - i * 21, 140));

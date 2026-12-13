@@ -59,10 +59,10 @@ static int probe_thermal(struct driver *d) { (void)d; return thermal_init(); }
 static int probe_sdmmc(struct driver *d)
 {
     (void)d;
+    block_init();
     if (sdmmc_init() != 0) {
         return -1;
     }
-    block_init();
     g_have_block = 1;
     return 0;
 }

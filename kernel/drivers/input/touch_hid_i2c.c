@@ -34,7 +34,13 @@ static struct {
     u16 pid;
     u32 max_x;
     u32 max_y;
+    char status[64];
 } T;
+
+const char *touch_status_str(void)
+{
+    return T.status[0] ? T.status : "not probed";
+}
 
 static inline u16 le16(const u8 *p)
 {
@@ -90,30 +96,37 @@ static void hid_send_cmd(u8 opcode, u8 arg)
 
 int touch_init(void)
 {
+    static const int buses[] = { PLATFORM_TOUCH_I2C_BUS, 0 };
     static const u8 cands[] = {
-        PLATFORM_TOUCH_I2C_ADDR, 0x4Au, 0x10u, 0x20u, 0x38u, 0x5Du
+        PLATFORM_TOUCH_I2C_ADDR, 0x4Au, 0x10u, 0x20u, 0x38u, 0x5Du,
+        0x2Cu, 0x01u, 0x09u
     };
-    unsigned i;
+    unsigned b, i;
     int addr;
 
     memset(&T, 0, sizeof(T));
-    for (i = 0; i < ARRAY_SIZE(cands); i++) {
-        if (i2c_probe(PLATFORM_TOUCH_I2C_BUS, cands[i]) == 0 &&
-            probe_hid_desc(PLATFORM_TOUCH_I2C_BUS, cands[i]) == 0) {
-            break;
+    strlcpy(T.status, "probing", sizeof(T.status));
+
+    for (b = 0; b < ARRAY_SIZE(buses) && !T.present; b++) {
+        int bus = buses[b];
+        for (i = 0; i < ARRAY_SIZE(cands) && !T.present; i++) {
+            (void)probe_hid_desc(bus, cands[i]);
         }
     }
     if (!T.present) {
-        for (addr = 0x08; addr <= 0x77; addr++) {
-            if (i2c_probe(PLATFORM_TOUCH_I2C_BUS, (u8)addr) == 0 &&
-                probe_hid_desc(PLATFORM_TOUCH_I2C_BUS, (u8)addr) == 0) {
-                break;
+        for (b = 0; b < ARRAY_SIZE(buses) && !T.present; b++) {
+            int bus = buses[b];
+            for (addr = 0x08; addr <= 0x77; addr++) {
+                if (i2c_probe(bus, (u8)addr) == 0 &&
+                    probe_hid_desc(bus, (u8)addr) == 0) {
+                    break;
+                }
             }
         }
     }
     if (!T.present) {
-        pr_info("touch: no HID-over-I2C digitizer on i2c%d\n",
-                PLATFORM_TOUCH_I2C_BUS);
+        strlcpy(T.status, "no HID-I2C descriptor on i2c1/i2c0", sizeof(T.status));
+        pr_info("touch: %s\n", T.status);
         return -1;
     }
 
@@ -123,6 +136,8 @@ int touch_init(void)
     hid_send_cmd(0x01u, 0x00u);
     mdelay(15);
 
+    snprintf(T.status, sizeof(T.status), "i2c%d/0x%02x %04x:%04x ok",
+             T.bus, T.addr, T.vid, T.pid);
     pr_info("touch: HID-over-I2C ready on i2c%d/0x%02x (vid=%04x pid=%04x max=%u)\n",
             T.bus, T.addr, T.vid, T.pid, T.max_input_len);
     return 0;

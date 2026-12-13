@@ -54,6 +54,12 @@ static int g_kbd_addr = -1;
 static int g_kbd_ep, g_kbd_mps, g_kbd_iface;
 static struct usb_net_info g_net_info;
 static int g_dev0_mps = 64;
+static char g_usb_status[96] = "not probed";
+
+const char *usb_status_str(void)
+{
+    return g_usb_status;
+}
 
 static inline u32 usb_rd(u32 op_off)
 {
@@ -521,14 +527,21 @@ int usb_init(void)
         { 2, 1, TEGRA_CLK_USB2 },
         { 1, 0, TEGRA_CLK_USB1 },
     };
-    int i, first_ok = -1, conn_ok = -1;
+    int i, first_ok = -1, conn_ok = -1, pos = 0;
 
+    memset(g_usb_status, 0, sizeof(g_usb_status));
 #ifdef PLATFORM_GPIO_USB3_VBUS
     gpio_direction_output(PLATFORM_GPIO_USB3_VBUS, 1);
 #endif
     if (tegra_dev_accessible(TEGRA_CLK_XUSB_HOST)) {
+        u32 xsc = readl(TEGRA_XUSB_BASE + 0x420u);
+        pos += snprintf(g_usb_status + pos, sizeof(g_usb_status) - (size_t)pos,
+                        "XUSB(%08x) ", xsc);
         pr_info("usb: Tegra XUSB xHCI clocked @ 0x%08x (portsc=0x%08x)\n",
-                TEGRA_XUSB_BASE, readl(TEGRA_XUSB_BASE + 0x420u));
+                TEGRA_XUSB_BASE, xsc);
+    } else {
+        pos += snprintf(g_usb_status + pos, sizeof(g_usb_status) - (size_t)pos,
+                        "XUSB=off ");
     }
 
     for (i = 0; i < 3; i++) {
@@ -544,6 +557,11 @@ int usb_init(void)
         }
         usb_port_power(0);
         sc = usb_rd(EHCI_PORTSC(0));
+        if (pos < (int)sizeof(g_usb_status) - 16) {
+            pos += snprintf(g_usb_status + pos, sizeof(g_usb_status) - (size_t)pos,
+                            "U%d=%s ", cands[i].id,
+                            (sc & EHCI_PORTSC_CONN) ? "CONN" : "empty");
+        }
         pr_info("usb: EHCI USB%d @ 0x%08x portsc=0x%08x (%s)\n",
                 cands[i].id, (u32)TEGRA_USB_BASE(cands[i].idx), sc,
                 (sc & EHCI_PORTSC_CONN) ? "connected" : "empty");
@@ -558,6 +576,9 @@ int usb_init(void)
 
     i = (conn_ok >= 0) ? conn_ok : first_ok;
     if (i < 0) {
+        if (!pos) {
+            strlcpy(g_usb_status, "no EHCI/XUSB clocked", sizeof(g_usb_status));
+        }
         pr_info("usb: EHCI controllers unclocked\n");
         return -1;
     }

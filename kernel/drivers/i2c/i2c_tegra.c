@@ -217,6 +217,9 @@ int i2c_write_reg(int bus, u8 addr, u8 reg, u8 val)
 int i2c_probe(int bus, u8 addr)
 {
     u8 tmp = 0;
+    if (i2c_read_reg(bus, addr, 0x00u, &tmp) == 0) {
+        return 0;
+    }
     return i2c_xfer_buf(bus, addr, 0, 0, &tmp, 1u);
 }
 

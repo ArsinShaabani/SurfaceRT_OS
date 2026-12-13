@@ -374,6 +374,7 @@ int sdio_cmd53_fn(int host_index, u8 fn, int write, int incr_addr, u32 addr,
 
 /* Marvell SDIO card register maps (verified against mainline mwifiex/sdio.c) */
 struct mwifiex_reg_map {
+    u8 poll_reg;
     u8 base0, base1;
     u8 status0, status1;
     u8 int_rsr, int_mask, int_status;
@@ -388,6 +389,7 @@ struct mwifiex_reg_map {
 };
 
 static const struct mwifiex_reg_map reg_sd8897 = {
+    .poll_reg = 0xC0,
     .base0 = 0x60, .base1 = 0x61,
     .status0 = 0xC0, .status1 = 0xC1,
     .int_rsr = 0x01, .int_mask = 0x02, .int_status = 0x03,
@@ -402,6 +404,7 @@ static const struct mwifiex_reg_map reg_sd8897 = {
 };
 
 static const struct mwifiex_reg_map reg_sd87xx = {
+    .poll_reg = 0x30,
     .base0 = 0x40, .base1 = 0x41,
     .status0 = 0x60, .status1 = 0x61,
     .int_rsr = 0x01, .int_mask = 0x02, .int_status = 0x03,
@@ -450,13 +453,18 @@ const char *wlan_last_error(void)
 static int fn1_rd(u32 reg, u8 *v) { return sdio_readb(SDIO_HOST_INDEX, 1u, reg, v); }
 static int fn1_wr(u32 reg, u8 v)  { return sdio_writeb(SDIO_HOST_INDEX, 1u, reg, v); }
 
+static u8 g_last_poll_val;
+
 static int poll_card_status(u8 mask, u32 timeout_ms)
 {
     u32 start = (u32)clock_uptime_ms();
     u8 v = 0;
     for (;;) {
-        if (fn1_rd(W.reg->status0, &v) == 0 && (v & mask) == mask) {
-            return 0;
+        if (fn1_rd(W.reg->poll_reg, &v) == 0) {
+            g_last_poll_val = v;
+            if ((v & mask) == mask) {
+                return 0;
+            }
         }
         if ((u32)clock_uptime_ms() - start > timeout_ms) {
             return -1;
@@ -578,8 +586,11 @@ static int prog_firmware_w_helper(void)
         u32 txlen, blocks;
 
         if (poll_card_status(0x09u, 500u) != 0) {
-            set_wlan_err("FW chunk poll timeout");
-            pr_err("wlan: FW poll timeout @ %u\n", offset);
+            snprintf(g_last_err, sizeof(g_last_err),
+                     "FW poll @ %u reg=0x%02x val=0x%02x",
+                     offset, W.reg->poll_reg, g_last_poll_val);
+            pr_err("wlan: FW poll timeout @ %u (reg 0x%02x=0x%02x)\n",
+                   offset, W.reg->poll_reg, g_last_poll_val);
             pmm_free_pages(fw, FW_MAX_SIZE / PAGE_SIZE);
             return -1;
         }
