@@ -9,6 +9,7 @@ vector check against the C header sizes.
 import hashlib
 import os
 import pathlib
+import re
 import struct
 import subprocess
 import sys
@@ -75,8 +76,10 @@ def test_gpt():
         dict(start=34, sectors=2048, type=gpt.TYPE_ESP, name="EFI System Partition"),
         dict(start=2082, sectors=4096, type=gpt.TYPE_LINUX_DATA, name="SRTOS-DATA"),
     ])
+    gpt.verify_gpt(img)
     parts = gpt.read(img)
     check(len(parts) == 2, "two partitions")
+    check(parts[0]["guid"] != parts[1]["guid"], "unique partition GUIDs")
     check(parts[0]["start"] == 34, "esp start")
     check(parts[1]["start"] == 2082, "data start")
     check(parts[0]["name"] == "EFI System Partition", "esp name")
@@ -205,8 +208,9 @@ def test_usb_package():
         pkg = os.path.join(tmp, "usb")
         for name in ("srtos-usb.img", "README.txt", "SHA256SUMS.txt",
                      "flash-windows.ps1", "flash-linux.sh", "device-check.ps1",
-                     "install-esp.ps1", "verify_stick.py",
-                     "UNLOCK-AND-BOOT.md", "scripts/fat32.py", "scripts/gpt.py"):
+                     "install-esp.ps1", "verify_stick.py", "srtos_usb_creator.py",
+                     "create-usb.cmd", "UNLOCK-AND-BOOT.md",
+                     "scripts/fat32.py", "scripts/gpt.py", "scripts/platforms.py"):
             check(os.path.exists(os.path.join(pkg, name)), "package has %s" % name)
 
         image = os.path.join(pkg, "srtos-usb.img")
@@ -226,6 +230,12 @@ def test_usb_package():
         check(rc.returncode == 0, "packaged verifier accepts the image: %s" %
               (rc.stdout.strip().splitlines() or [""])[-1])
 
+        # test USB creator FAT32 staging + directory verification
+        staged = os.path.join(tmp, "fat32_usb")
+        rc = subprocess.run([sys.executable, os.path.join(pkg, "srtos_usb_creator.py"),
+                             "--cli", "--platform", platform, "--stage-dir", staged],
+                            capture_output=True, text=True)
+        check(rc.returncode == 0, "usb creator staging + directory verify")
         # ... and must reject a damaged one
         broken = os.path.join(tmp, "broken.img")
         with open(image, "rb") as src, open(broken, "wb") as dst:
@@ -241,6 +251,7 @@ def test_usb_package():
 def test_platforms():
     """Both supported boards must be described consistently end to end."""
     print("platforms")
+    check(DEFAULT_PLATFORM == "tegra114", "default platform is Surface 2 (tegra114)")
     expected = {"tegra30": "cortex-a9", "tegra114": "cortex-a15"}
     check(set(PLATFORMS) == set(expected), "platform table entries")
     for name, mcpu in expected.items():
@@ -250,7 +261,7 @@ def test_platforms():
         check(os.path.exists(header), "%s SoC header" % name)
         if os.path.exists(header):
             text = open(header).read()
-            check('SRTOS_PLATFORM_TOKEN "%s"' % name in text,
+            check(bool(re.search(r'SRTOS_PLATFORM_TOKEN\s+"%s"' % name, text)),
                   "%s platform token" % name)
             check(soc["define"] in text, "%s SoC define" % name)
     # the family wide register map must exist and be shared
@@ -334,9 +345,12 @@ def test_images():
         cfg = rd.read("/SRTOS/BOOT.CFG")
         check(b"kernel=KERNEL.ELF" in cfg, "boot config content")
         with open(os.path.join(tmp, "srtos-usb.img"), "rb") as f:
-            f.seek(0)
-            head = f.read(1024)
-        check(head[450] == 0xEE, "USB image has a protective MBR")
+            usb_bytes = f.read()
+        check(usb_bytes[450] == 0xEE, "USB image has a protective MBR")
+        check(gpt.verify_gpt(usb_bytes), "USB image primary & backup GPT CRCs valid")
+        with open(os.path.join(tmp, "srtos-disk.img"), "rb") as f:
+            disk_bytes = f.read()
+        check(gpt.verify_gpt(disk_bytes), "Disk image primary & backup GPT CRCs valid")
 
 
 def main():

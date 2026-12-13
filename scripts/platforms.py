@@ -28,7 +28,7 @@ PLATFORMS = {
     },
 }
 
-DEFAULT_PLATFORM = "tegra30"
+DEFAULT_PLATFORM = "tegra114"
 
 
 def describe(name):

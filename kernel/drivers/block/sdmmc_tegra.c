@@ -1,13 +1,9 @@
 /*
- * SurfaceRT_OS - Tegra 3 SDHCI host controller driver
+ * SurfaceRT_OS - Tegra SDHCI host controller driver (Tegra 3 & Tegra 4)
  *
- * Drives the internal eMMC (SDMMC4), the microSD slot (SDMMC1) and the SDIO
- * Wi-Fi module (SDMMC2) through one SDHCI-compatible core.  Transfers use PIO
- * (the SDHCI buffer port): slower than ADMA, but it works without any DMA
- * descriptor plumbing and is plenty for a 40 MB/s eMMC boot partition.
- *
- * Card identification implements the SD (ACMD41) and MMC (CMD1) paths plus
- * high capacity (CSD v2) block addressing.
+ * Drives internal eMMC (SDMMC4), microSD (SDMMC3 on Surface 2, SDMMC1 on
+ * Surface RT), and exports the Wi-Fi SDIO slot (SDMMC1 on Surface 2, SDMMC2
+ * on Surface RT) for CMD52/CMD53 transport drivers.
  */
 #include <srtos/types.h>
 #include <srtos/kernel.h>
@@ -19,12 +15,13 @@
 #include <srtos/soc.h>
 #include <srtos/sd_bits.h>
 
-#define SDMMC_TIMEOUT_MS 500
-#define MAX_BLOCKS_PER_XFER 64
+#define SDMMC_TIMEOUT_MS 500u
+#define MAX_BLOCKS_PER_XFER 64u
 
 struct sdmmc_host {
     const char *name;
     int index;          /* SDMMC controller number 1..4 */
+    int clk_id;
     u32 base;
     u32 ocr;
     u32 rca;
@@ -32,24 +29,32 @@ struct sdmmc_host {
     int high_capacity;
     int present;
     int is_sdio;
+    int read_only;
     struct block_device bd;
 };
 
 static struct sdmmc_host hosts[4];
 
-static inline u32 mmc_rd(struct sdmmc_host *h, u32 off)
+static int sdmmc_clk_id(int index)
 {
-    return readl(h->base + off);
+    switch (index) {
+    case 1: return TEGRA_CLK_SDMMC1;
+    case 3: return TEGRA_CLK_SDMMC3;
+    case 4: return TEGRA_CLK_SDMMC4;
+    default: return -1;
+    }
 }
 
-static inline void mmc_wr(struct sdmmc_host *h, u32 off, u32 v)
-{
-    writel(v, h->base + off);
-}
+static inline u32 mmc_rd32(struct sdmmc_host *h, u32 off) { return readl(h->base + off); }
+static inline void mmc_wr32(struct sdmmc_host *h, u32 off, u32 v) { writel(v, h->base + off); }
+static inline u16 mmc_rd16(struct sdmmc_host *h, u32 off) { return readw(h->base + off); }
+static inline void mmc_wr16(struct sdmmc_host *h, u32 off, u16 v) { writew(v, h->base + off); }
+static inline u8 mmc_rd8(struct sdmmc_host *h, u32 off) { return readb(h->base + off); }
+static inline void mmc_wr8(struct sdmmc_host *h, u32 off, u8 v) { writeb(v, h->base + off); }
 
 static inline u32 mmc_state(struct sdmmc_host *h)
 {
-    return mmc_rd(h, SDHCI_PRESENT_STATE);
+    return mmc_rd32(h, SDHCI_PRESENT_STATE);
 }
 
 static int mmc_wait_state(struct sdmmc_host *h, u32 mask, u32 value)
@@ -65,164 +70,201 @@ static int mmc_wait_state(struct sdmmc_host *h, u32 mask, u32 value)
 
 static int mmc_reset(struct sdmmc_host *h)
 {
-    mmc_wr(h, SDHCI_SOFTWARE_RESET, 1);
-    if (mmc_wait_state(h, 1u << 24, 0) != 0) {
-        /* the reset bit lives in the clock control register's high byte on
-         * some SDHCI revisions; poll the register directly */
-    }
-    {
-        u32 start = (u32)clock_uptime_ms();
-        while (mmc_rd(h, SDHCI_SOFTWARE_RESET) & 1) {
-            if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
-                return -1;
-            }
+    u32 start = (u32)clock_uptime_ms();
+    mmc_wr8(h, SDHCI_SOFTWARE_RESET, 0x01u); /* reset all */
+    while (mmc_rd8(h, SDHCI_SOFTWARE_RESET) & 0x01u) {
+        if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
+            return -1;
         }
     }
-    mmc_wr(h, SDHCI_TIMEOUT_CONTROL, 0x0E);
-    mmc_wr(h, SDHCI_NORMAL_INT_STATUS, 0xFFFF);
-    mmc_wr(h, SDHCI_ERROR_INT_STATUS, 0xFFFF);
-    mmc_wr(h, SDHCI_NORMAL_INT_ENABLE, 0x0003);
-    mmc_wr(h, SDHCI_ERROR_INT_ENABLE, 0x0000);
+    mmc_wr8(h, SDHCI_TIMEOUT_CONTROL, 0x0Eu);
+    mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, 0xFFFFu);
+    mmc_wr16(h, SDHCI_ERROR_INT_STATUS, 0xFFFFu);
+    mmc_wr16(h, SDHCI_NORMAL_INT_ENABLE, 0x0033u); /* cmd/xfer/buf rdy */
+    mmc_wr16(h, SDHCI_ERROR_INT_ENABLE, 0xFFFFu);
+    mmc_wr16(h, SDHCI_NORMAL_INT_SIGNAL, 0x0000u);
+    mmc_wr16(h, SDHCI_ERROR_INT_SIGNAL, 0x0000u);
     return 0;
 }
 
 static void mmc_set_clock(struct sdmmc_host *h, u32 hz)
 {
-    u32 caps = mmc_rd(h, SDHCI_CAPABILITIES);
-    u32 base_hz = (caps >> 8) & 0xFF;
-    u32 div;
+    u32 caps = mmc_rd32(h, SDHCI_CAPABILITIES);
+    u32 base_mhz = (caps >> 8) & 0xFFu;
+    u32 base_hz = base_mhz ? base_mhz * 1000000u : 48000000u;
+    u32 div = 0;
+    u16 clk;
+    u32 start;
 
-    base_hz = base_hz ? base_hz * 1000000u : 50000000u;
+    mmc_wr16(h, SDHCI_CLOCK_CONTROL, 0);
     if (!hz) {
-        mmc_wr(h, SDHCI_CLOCK_CONTROL, 0);
         return;
     }
-    div = base_hz / (2u * hz);
-    if (div > 0x3FF) {
-        div = 0x3FF;
+    if (base_hz > hz) {
+        div = (base_hz + (2u * hz) - 1u) / (2u * hz);
+        if (div == 0) {
+            div = 1;
+        }
+        if (div > 0x3FFu) {
+            div = 0x3FFu;
+        }
     }
-    mmc_wr(h, SDHCI_CLOCK_CONTROL, 0);
-    mmc_wr(h, SDHCI_CLOCK_CONTROL, (div & 0xFF) | ((div >> 8) & 0x3) << 8);
-    mmc_wr(h, SDHCI_CLOCK_CONTROL, (div & 0xFF) | ((div >> 8) & 0x3) << 8 | BIT(0));
-    mdelay(1);
-    mmc_wr(h, SDHCI_CLOCK_CONTROL,
-           (div & 0xFF) | (((div >> 8) & 0x3) << 8) | BIT(0) | BIT(2));
+    clk = (u16)(((div & 0xFFu) << 8) | (((div >> 8) & 0x03u) << 6) | BIT(0));
+    mmc_wr16(h, SDHCI_CLOCK_CONTROL, clk);
+    start = (u32)clock_uptime_ms();
+    while (!(mmc_rd16(h, SDHCI_CLOCK_CONTROL) & BIT(1))) {
+        if ((u32)clock_uptime_ms() - start > 50u) {
+            break;
+        }
+    }
+    mmc_wr16(h, SDHCI_CLOCK_CONTROL, (u16)(clk | BIT(2)));
     mdelay(1);
 }
 
 static void mmc_set_bus_width(struct sdmmc_host *h, int width)
 {
-    u32 ctrl = mmc_rd(h, SDHCI_HOST_CONTROL) & ~0x22u;
+    u8 ctrl = (u8)(mmc_rd8(h, SDHCI_HOST_CONTROL) & ~0x22u);
     if (width == 4) {
-        ctrl |= 0x02;
+        ctrl |= 0x02u;
     } else if (width == 8) {
-        ctrl |= 0x20;
+        ctrl |= 0x20u;
     }
-    mmc_wr(h, SDHCI_HOST_CONTROL, ctrl);
+    mmc_wr8(h, SDHCI_HOST_CONTROL, ctrl);
 }
 
 static int mmc_send_cmd(struct sdmmc_host *h, u32 idx, u32 arg, u32 flags,
                         u32 *resp)
 {
-    u32 cmd = (idx << 8) | (flags & 0x3F);
+    u16 cmd = (u16)(((idx & 0x3Fu) << 8) | (flags & 0xFFu));
     u32 start;
     int i;
 
-    if (mmc_wait_state(h, BIT(0) | BIT(1), 0) != 0) { /* CMD/DAT inhibit */
+    if (mmc_wait_state(h, BIT(0) | BIT(1), 0) != 0) {
         return -1;
     }
-    mmc_wr(h, SDHCI_ARGUMENT, arg);
-    mmc_wr(h, SDHCI_COMMAND, cmd);
+    mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, 0xFFFFu);
+    mmc_wr16(h, SDHCI_ERROR_INT_STATUS, 0xFFFFu);
+    mmc_wr32(h, SDHCI_ARGUMENT, arg);
+    mmc_wr16(h, SDHCI_COMMAND, cmd);
 
     start = (u32)clock_uptime_ms();
     for (;;) {
-        u32 st = mmc_rd(h, SDHCI_NORMAL_INT_STATUS);
-        if (st & BIT(0)) { /* command complete */
-            mmc_wr(h, SDHCI_NORMAL_INT_STATUS, BIT(0));
-            break;
-        }
-        if (st & BIT(15)) { /* error interrupt */
-            u32 err = mmc_rd(h, SDHCI_ERROR_INT_STATUS);
-            mmc_wr(h, SDHCI_ERROR_INT_STATUS, err);
-            mmc_wr(h, SDHCI_NORMAL_INT_STATUS, 0xFFFF);
-            pr_debug("sdmmc%d: cmd%u error 0x%04x\n", h->index, idx, err);
+        u16 st = mmc_rd16(h, SDHCI_NORMAL_INT_STATUS);
+        if (st & BIT(15)) {
+            u16 err = mmc_rd16(h, SDHCI_ERROR_INT_STATUS);
+            mmc_wr16(h, SDHCI_ERROR_INT_STATUS, err);
+            mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, 0xFFFFu);
+            pr_debug("sdmmc%d: cmd%u err 0x%04x\n", h->index, idx, err);
             return -1;
+        }
+        if (st & BIT(0)) {
+            mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, BIT(0));
+            break;
         }
         if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
             return -1;
         }
     }
+    if ((flags & 0x03u) == 0x03u) { /* R1b busy wait */
+        (void)mmc_wait_state(h, BIT(1), 0);
+    }
     if (resp) {
         for (i = 0; i < 4; i++) {
-            resp[i] = mmc_rd(h, SDHCI_RESPONSE + i * 4);
+            resp[i] = mmc_rd32(h, SDHCI_RESPONSE + (u32)i * 4u);
         }
     }
     return 0;
 }
 
-static int mmc_pio_transfer(struct sdmmc_host *h, u64 lba, u32 blocks, void *buf,
+static int mmc_pio_transfer(struct sdmmc_host *h, u32 addr, u32 blocks, void *buf,
                             int write)
 {
     u32 *p = (u32 *)buf;
-    u32 words, i;
-    u32 mask = write ? BIT(5) : BIT(5);
+    u32 b, w;
+    u16 cmd_idx = write ? (blocks > 1u ? 25u : 24u) : (blocks > 1u ? 18u : 17u);
+    u16 xfer_mode = (u16)((blocks > 1u ? (BIT(5) | BIT(1)) : 0u) |
+                          (write ? 0u : BIT(4)));
+    u16 cmd_reg = (u16)((cmd_idx << 8) | BIT(5) | BIT(4) | BIT(3) | 0x02u);
 
-    (void)mask;
-    mmc_wr(h, SDHCI_BLOCK_SIZE, (1u << 16) | 512u);
-    mmc_wr(h, SDHCI_BLOCK_COUNT, blocks ? blocks : 1);
-    mmc_wr(h, SDHCI_ARGUMENT, (u32)lba);
-    mmc_wr(h, SDHCI_TRANSFER_MODE,
-           (blocks > 1 ? BIT(5) | BIT(1) : 0) | (write ? 0 : BIT(4)) |
-               (write ? 0 : 0));
-    mmc_wr(h, SDHCI_COMMAND,
-           ((blocks > 1 ? 25u : 24u) << 8) | BIT(4) | BIT(3) | BIT(5) |
-               (write ? 0 : BIT(4)));
-
-    words = (blocks ? blocks : 1) * 128;
-    for (i = 0; i < words; i++) {
-        u32 start = (u32)clock_uptime_ms();
-        if (write) {
-            while (mmc_state(h) & BIT(1)) {
-                if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
-                    return -1;
-                }
-            }
-            mmc_wr(h, SDHCI_BUFFER, p[i]);
-        } else {
-            while (mmc_state(h) & BIT(11)) {
-                if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
-                    return -1;
-                }
-            }
-            p[i] = mmc_rd(h, SDHCI_BUFFER);
-        }
+    if (!blocks) {
+        blocks = 1;
     }
+    if (mmc_wait_state(h, BIT(0) | BIT(1), 0) != 0) {
+        return -1;
+    }
+    mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, 0xFFFFu);
+    mmc_wr16(h, SDHCI_ERROR_INT_STATUS, 0xFFFFu);
+    mmc_wr16(h, SDHCI_BLOCK_SIZE, 512u);
+    mmc_wr16(h, SDHCI_BLOCK_COUNT, (u16)blocks);
+    mmc_wr32(h, SDHCI_ARGUMENT, addr);
+    mmc_wr16(h, SDHCI_TRANSFER_MODE, xfer_mode);
+    mmc_wr16(h, SDHCI_COMMAND, cmd_reg);
+
+    /* Wait for command complete first. */
     {
         u32 start = (u32)clock_uptime_ms();
-        while (!(mmc_rd(h, SDHCI_NORMAL_INT_STATUS) & BIT(1))) {
+        while (!(mmc_rd16(h, SDHCI_NORMAL_INT_STATUS) & BIT(0))) {
+            if (mmc_rd16(h, SDHCI_NORMAL_INT_STATUS) & BIT(15)) {
+                mmc_wr16(h, SDHCI_ERROR_INT_STATUS, 0xFFFFu);
+                mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, 0xFFFFu);
+                return -1;
+            }
             if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
                 return -1;
             }
-            if (mmc_rd(h, SDHCI_NORMAL_INT_STATUS) & BIT(15)) {
-                mmc_wr(h, SDHCI_ERROR_INT_STATUS, 0xFFFF);
-                mmc_wr(h, SDHCI_NORMAL_INT_STATUS, 0xFFFF);
+        }
+        mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, BIT(0));
+    }
+
+    for (b = 0; b < blocks; b++) {
+        u32 start = (u32)clock_uptime_ms();
+        u32 ready_bit = write ? BIT(10) : BIT(11);
+        while (!(mmc_state(h) & ready_bit)) {
+            if (mmc_rd16(h, SDHCI_NORMAL_INT_STATUS) & BIT(15)) {
+                mmc_wr16(h, SDHCI_ERROR_INT_STATUS, 0xFFFFu);
+                mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, 0xFFFFu);
+                return -1;
+            }
+            if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
+                return -1;
+            }
+        }
+        for (w = 0; w < 128u; w++) {
+            if (write) {
+                mmc_wr32(h, SDHCI_BUFFER, *p++);
+            } else {
+                *p++ = mmc_rd32(h, SDHCI_BUFFER);
+            }
+        }
+    }
+
+    {
+        u32 start = (u32)clock_uptime_ms();
+        while (!(mmc_rd16(h, SDHCI_NORMAL_INT_STATUS) & BIT(1))) {
+            if (mmc_rd16(h, SDHCI_NORMAL_INT_STATUS) & BIT(15)) {
+                mmc_wr16(h, SDHCI_ERROR_INT_STATUS, 0xFFFFu);
+                mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, 0xFFFFu);
+                return -1;
+            }
+            if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
                 return -1;
             }
         }
     }
-    mmc_wr(h, SDHCI_NORMAL_INT_STATUS, 0xFFFF);
+    mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, 0xFFFFu);
+    if (blocks > 1u) {
+        (void)mmc_send_cmd(h, 12u, 0, 0x03u | 0x18u, 0); /* STOP_TRANSMISSION */
+    }
     return 0;
 }
 
-#define CMD_RESP_NONE 0x00
-#define CMD_RESP_136 0x01
-#define CMD_RESP_48 0x02
-#define CMD_RESP_48_BUSY 0x03
-#define CMD_DATA_PRESENT 0x20
-#define CMD_CRC_CHECK 0x08
-#define CMD_IDX_CHECK 0x10
+#define CMD_RESP_NONE    0x00u
+#define CMD_RESP_136     0x01u
+#define CMD_RESP_48      0x02u
+#define CMD_RESP_48_BUSY 0x03u
+#define CMD_CRC_CHECK    0x08u
+#define CMD_IDX_CHECK    0x10u
 
-/* Bit extraction lives in a header so the host tests can verify it. */
 #define extract_bits(resp, start, end) sd_extract_bits((resp), (start), (end))
 
 static int sd_send_acmd(struct sdmmc_host *h, u32 acmd, u32 arg, u32 *resp)
@@ -248,7 +290,7 @@ static int sdmmc_identify(struct sdmmc_host *h, int is_sd)
     mdelay(2);
 
     if (is_sd) {
-        mmc_send_cmd(h, 8, 0x1AA, CMD_RESP_48 | CMD_CRC_CHECK | CMD_IDX_CHECK,
+        mmc_send_cmd(h, 8, 0x1AAu, CMD_RESP_48 | CMD_CRC_CHECK | CMD_IDX_CHECK,
                      resp);
     }
 
@@ -259,11 +301,7 @@ static int sdmmc_identify(struct sdmmc_host *h, int is_sd)
                 continue;
             }
         } else {
-            u32 arg = 0x40FF8000u;
-            if (h->capacity_blocks > 0xFFFFFFFFull / 512u) {
-                arg |= BIT(30);
-            }
-            if (mmc_send_cmd(h, 1, arg, CMD_RESP_48, &ocr) != 0) {
+            if (mmc_send_cmd(h, 1, 0x40FF8080u, CMD_RESP_48, &ocr) != 0) {
                 mdelay(10);
                 continue;
             }
@@ -282,11 +320,19 @@ static int sdmmc_identify(struct sdmmc_host *h, int is_sd)
     if (mmc_send_cmd(h, 2, 0, CMD_RESP_136 | CMD_CRC_CHECK, resp) != 0) {
         return -1;
     }
-    if (mmc_send_cmd(h, 3, 1u << 16, CMD_RESP_48 | CMD_CRC_CHECK | CMD_IDX_CHECK,
-                     resp) != 0) {
-        return -1;
+    if (is_sd) {
+        if (mmc_send_cmd(h, 3, 0, CMD_RESP_48 | CMD_CRC_CHECK | CMD_IDX_CHECK,
+                         resp) != 0) {
+            return -1;
+        }
+        h->rca = (resp[0] >> 16) & 0xFFFFu;
+    } else {
+        h->rca = 1;
+        if (mmc_send_cmd(h, 3, h->rca << 16,
+                         CMD_RESP_48 | CMD_CRC_CHECK | CMD_IDX_CHECK, resp) != 0) {
+            return -1;
+        }
     }
-    h->rca = (resp[0] >> 16) & 0xFFFF;
 
     if (mmc_send_cmd(h, 9, h->rca << 16, CMD_RESP_136 | CMD_CRC_CHECK, resp) != 0) {
         return -1;
@@ -295,10 +341,10 @@ static int sdmmc_identify(struct sdmmc_host *h, int is_sd)
         u32 c_size = extract_bits(resp, 48, 69);
         u32 c_size_mult = extract_bits(resp, 39, 41);
         u32 read_bl_len = extract_bits(resp, 80, 83);
-        if (c_size >= 0x0FFF) {
-            h->capacity_blocks = (c_size + 1) * 1024;
+        if (is_sd && (extract_bits(resp, 118, 119) == 1u || c_size >= 0x0FFFu)) {
+            h->capacity_blocks = (c_size + 1u) * 1024u;
         } else {
-            u64 blocks = (u64)(c_size + 1) << (c_size_mult + 2);
+            u64 blocks = (u64)(c_size + 1u) << (c_size_mult + 2u);
             u64 bytes = blocks << read_bl_len;
             h->capacity_blocks = (u32)(bytes / 512u);
         }
@@ -308,10 +354,22 @@ static int sdmmc_identify(struct sdmmc_host *h, int is_sd)
         return -1;
     }
     if (is_sd) {
-        sd_send_acmd(h, 6, 2, 0); /* 4 bit bus */
-        mmc_set_bus_width(h, 4);
+        if (sd_send_acmd(h, 6, 2, 0) == 0) {
+            mmc_set_bus_width(h, 4);
+        }
     } else {
-        mmc_set_bus_width(h, 8);
+        /* Switch eMMC bus width via CMD6 (BUS_WIDTH[183]=2 -> 8-bit) before
+         * widening host controller; stay on 1-bit if CMD6 fails. */
+        if (mmc_send_cmd(h, 6, 0x03B70200u,
+                         CMD_RESP_48_BUSY | CMD_CRC_CHECK | CMD_IDX_CHECK, 0) == 0) {
+            mmc_set_bus_width(h, 8);
+        } else if (mmc_send_cmd(h, 6, 0x03B70100u,
+                                CMD_RESP_48_BUSY | CMD_CRC_CHECK | CMD_IDX_CHECK,
+                                0) == 0) {
+            mmc_set_bus_width(h, 4);
+        } else {
+            mmc_set_bus_width(h, 1);
+        }
     }
     mmc_send_cmd(h, 16, 512, CMD_RESP_48, 0);
     mmc_set_clock(h, 25000000);
@@ -340,6 +398,10 @@ static int sdmmc_bd_write(struct block_device *bd, u64 lba, u32 count,
 {
     struct sdmmc_host *h = (struct sdmmc_host *)bd->priv;
     const u8 *p = (const u8 *)buf;
+    if (h->read_only) {
+        pr_warn("%s: write blocked in safe mode\n", h->name);
+        return -1;
+    }
     while (count) {
         u32 n = count > MAX_BLOCKS_PER_XFER ? MAX_BLOCKS_PER_XFER : count;
         u32 addr = h->high_capacity ? (u32)lba : (u32)(lba * 512u);
@@ -370,21 +432,23 @@ struct sdmmc_host *sdmmc_host_get(int index)
     return 0;
 }
 
-/* Board wiring comes from the platform header (see <srtos/soc.h>). */
 static const struct {
     int index;
     const char *name;
     const char *what;
     int is_sd;
+    int is_sdio;
 } board_slots[] = {
-    { PLATFORM_SDMMC_EMMC, "mmcblk0", "eMMC", 0 },
-    { PLATFORM_SDMMC_SD, "mmcblk1", "microSD", 1 },
+    { PLATFORM_SDMMC_EMMC, "mmcblk0", "eMMC", 0, 0 },
+    { PLATFORM_SDMMC_SD,   "mmcblk1", "microSD", 1, 0 },
+    { PLATFORM_SDMMC_WIFI, "sdio0",   "Wi-Fi SDIO", 0, 1 },
 };
 
 int sdmmc_init(void)
 {
     unsigned i;
     int found = 0;
+    int safe = cmdline_has("safemode=1");
 
     memset(hosts, 0, sizeof(hosts));
     for (i = 0; i < ARRAY_SIZE(board_slots); i++) {
@@ -393,21 +457,36 @@ int sdmmc_init(void)
 
         h->index = board_slots[i].index;
         h->name = board_slots[i].name;
+        h->is_sdio = board_slots[i].is_sdio;
+        h->read_only = (safe && !board_slots[i].is_sd && !board_slots[i].is_sdio);
+        h->clk_id = sdmmc_clk_id(h->index);
         h->base = TEGRA_SDMMC_BASE(h->index - 1);
 
-        mmc_wr(h, SDHCI_POWER_CONTROL, 0);
+        if (h->clk_id >= 0 && !tegra_dev_accessible(h->clk_id)) {
+            pr_info("sdmmc%d: %s clock inactive (skipping)\n", h->index,
+                    board_slots[i].what);
+            continue;
+        }
+
+        mmc_wr8(h, SDHCI_POWER_CONTROL, 0);
         if (mmc_reset(h) != 0) {
             pr_warn("sdmmc%d: controller reset failed\n", h->index);
             continue;
         }
-        mmc_wr(h, SDHCI_POWER_CONTROL, 0x0E | BIT(0)); /* 3.3V, bus power */
+        mmc_wr8(h, SDHCI_POWER_CONTROL, 0x0Eu | BIT(0)); /* 3.3V, bus power */
         mdelay(2);
         mmc_set_clock(h, 400000);
 
-        state = mmc_state(h);
-        if (!(state & BIT(16))) { /* card inserted / CMD line high */
-            pr_info("sdmmc%d: no card on %s\n", h->index, board_slots[i].what);
+        if (h->is_sdio) {
+            h->present = 1;
             continue;
+        }
+        if (board_slots[i].is_sd) {
+            state = mmc_state(h);
+            if (!(state & BIT(16))) {
+                pr_info("sdmmc%d: no card on %s\n", h->index, board_slots[i].what);
+                continue;
+            }
         }
         if (sdmmc_identify(h, board_slots[i].is_sd) != 0) {
             pr_warn("sdmmc%d: %s identification failed\n", h->index,
@@ -423,85 +502,81 @@ int sdmmc_init(void)
         h->bd.write = sdmmc_bd_write;
         h->bd.flush = sdmmc_bd_flush;
         block_register(&h->bd);
-        pr_info("sdmmc%d: %s ready, %u MiB, %s capacity, RCA 0x%04x\n", h->index,
+        pr_info("sdmmc%d: %s ready, %u MiB%s, RCA 0x%04x\n", h->index,
                 board_slots[i].what,
-                (u32)((h->capacity_blocks * 512ull) >> 20),
-                h->high_capacity ? "high" : "standard", h->rca);
+                (u32)(((u64)h->capacity_blocks * 512ull) >> 20),
+                h->read_only ? " [RO]" : "", h->rca);
         found++;
     }
     return found ? 0 : -1;
 }
 
 /* ------------------------------------------------------------ SDIO access --- */
-/*
- * Raw SDIO commands for transport drivers (the Wi-Fi module on SDMMC2 needs
- * CMD52/CMD53 which are not part of the block protocol).
- */
 int sdio_cmd(int host_index, u32 cmd, u32 arg, u32 flags, u32 *resp)
 {
     struct sdmmc_host *h = sdmmc_host_get(host_index);
-    if (!h) {
+    u32 f = (cmd == 5 || cmd == 3) ? CMD_RESP_48
+                                   : (CMD_RESP_48 | CMD_CRC_CHECK | CMD_IDX_CHECK);
+    if (!h || !h->present) {
         return -1;
     }
     (void)flags;
-    return mmc_send_cmd(h, cmd, arg, CMD_RESP_48 | CMD_CRC_CHECK | CMD_IDX_CHECK,
-                        resp);
+    return mmc_send_cmd(h, cmd, arg, f, resp);
 }
 
 int sdio_cmd53(int host_index, int write, u32 addr, void *buf, u32 blocks,
                u32 block_size)
 {
     struct sdmmc_host *h = sdmmc_host_get(host_index);
-    u32 arg, words, i;
+    u32 arg, b, w;
     u32 *p = (u32 *)buf;
 
-    if (!h || !blocks) {
+    if (!h || !h->present || !blocks || !block_size) {
         return -1;
     }
     mmc_set_clock(h, 25000000);
-    mmc_wr(h, SDHCI_BLOCK_SIZE, ((block_size & 0xFFF) << 16) | 512u);
-    mmc_wr(h, SDHCI_BLOCK_COUNT, blocks);
+    mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, 0xFFFFu);
+    mmc_wr16(h, SDHCI_ERROR_INT_STATUS, 0xFFFFu);
+    mmc_wr16(h, SDHCI_BLOCK_SIZE, (u16)(block_size & 0xFFFu));
+    mmc_wr16(h, SDHCI_BLOCK_COUNT, (u16)blocks);
 
     arg = ((write ? 1u : 0u) << 31) | (1u << 28) | (1u << 27) |
           (((addr >> 9) & 0x1FFFFu) << 9) | (blocks & 0x1FFu);
-    mmc_wr(h, SDHCI_ARGUMENT, arg);
-    mmc_wr(h, SDHCI_TRANSFER_MODE,
-           BIT(5) | BIT(1) | (write ? 0u : BIT(4)));
-    mmc_wr(h, SDHCI_COMMAND, (53u << 8) | BIT(5) | BIT(4) | BIT(3) |
-                                 (write ? 0u : BIT(4)));
+    mmc_wr32(h, SDHCI_ARGUMENT, arg);
+    mmc_wr16(h, SDHCI_TRANSFER_MODE,
+             (u16)(BIT(5) | BIT(1) | (write ? 0u : BIT(4))));
+    mmc_wr16(h, SDHCI_COMMAND,
+             (u16)((53u << 8) | BIT(5) | BIT(4) | BIT(3) | 0x02u));
 
-    words = blocks * (block_size / 4u);
-    for (i = 0; i < words; i++) {
+    for (b = 0; b < blocks; b++) {
         u32 start = (u32)clock_uptime_ms();
-        if (write) {
-            while (mmc_state(h) & BIT(1)) {
-                if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
-                    return -1;
-                }
+        u32 ready_bit = write ? BIT(10) : BIT(11);
+        while (!(mmc_state(h) & ready_bit)) {
+            if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
+                return -1;
             }
-            mmc_wr(h, SDHCI_BUFFER, p[i]);
-        } else {
-            while (mmc_state(h) & BIT(11)) {
-                if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
-                    return -1;
-                }
+        }
+        for (w = 0; w < block_size / 4u; w++) {
+            if (write) {
+                mmc_wr32(h, SDHCI_BUFFER, *p++);
+            } else {
+                *p++ = mmc_rd32(h, SDHCI_BUFFER);
             }
-            p[i] = mmc_rd(h, SDHCI_BUFFER);
         }
     }
     {
         u32 start = (u32)clock_uptime_ms();
-        while (!(mmc_rd(h, SDHCI_NORMAL_INT_STATUS) & BIT(1))) {
-            if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
+        while (!(mmc_rd16(h, SDHCI_NORMAL_INT_STATUS) & BIT(1))) {
+            if (mmc_rd16(h, SDHCI_NORMAL_INT_STATUS) & BIT(15)) {
+                mmc_wr16(h, SDHCI_ERROR_INT_STATUS, 0xFFFFu);
+                mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, 0xFFFFu);
                 return -1;
             }
-            if (mmc_rd(h, SDHCI_NORMAL_INT_STATUS) & BIT(15)) {
-                mmc_wr(h, SDHCI_ERROR_INT_STATUS, 0xFFFF);
-                mmc_wr(h, SDHCI_NORMAL_INT_STATUS, 0xFFFF);
+            if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
                 return -1;
             }
         }
     }
-    mmc_wr(h, SDHCI_NORMAL_INT_STATUS, 0xFFFF);
+    mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, 0xFFFFu);
     return 0;
 }

@@ -14,25 +14,32 @@
 #include <srtos/string.h>
 #include <srtos/platform.h>
 #include <srtos/svc.h>
+#include <srtos/soc.h>
 
 #define HEAP_PAGES 4096u /* 16 MiB kernel heap */
+
+void ui_menu_thread(void *arg);
 
 static void banner(const struct srt_bootinfo *bi)
 {
     printk("\n");
     printk("  ============================================================\n");
     printk("   SurfaceRT_OS " SRTOS_VERSION "  \"" SRTOS_CODENAME "\"\n");
-    printk("   Microsoft Surface RT - NVIDIA Tegra 3 (T30), 4x Cortex-A9\n");
+    printk("   %s - %s, %d x %s\n", SRTOS_BOARD_NAME, SRTOS_SOC_NAME,
+           PLATFORM_CPU_CORES, PLATFORM_CPU_NAME);
     printk("  ============================================================\n");
     if (bi) {
-        printk("  RAM      : %u MiB at 0x%08x\n", (u32)(bi->ram_size / (1024 * 1024)),
-               (u32)bi->ram_base);
+        printk("  RAM      : %u MiB at 0x%08x\n",
+               (u32)(bi->ram_size / (1024ull * 1024ull)), (u32)bi->ram_base);
         if (bi->fb.phys) {
             printk("  Display  : %ux%u %s at 0x%08x\n", bi->fb.width, bi->fb.height,
                    bi->fb.format == SRT_FB_BGRX ? "BGRX" : "RGBX",
                    (u32)bi->fb.phys);
         } else {
             printk("  Display  : none (headless)\n");
+        }
+        if (bi->loader_flags & SRT_BOOT_FLAG_SAFE_MODE) {
+            printk("  Mode     : SAFE MODE (eMMC read-only, verbose logging)\n");
         }
     }
     printk("\n");
@@ -53,6 +60,9 @@ void kmain(const struct srt_bootinfo *bi)
     void *heap;
     size_t used, peak, total;
 
+    if (bi && (bi->loader_flags & SRT_BOOT_FLAG_SAFE_MODE)) {
+        log_set_level(LOG_DEBUG);
+    }
     banner(bi);
     pmm_init(bi);
 
@@ -67,7 +77,8 @@ void kmain(const struct srt_bootinfo *bi)
     heap_stats(&used, &peak, &total);
     pr_info("heap: %u KiB arena, %u bytes in use\n", (u32)(total / 1024), (u32)used);
 
-    irq_init();
+    /* GIC is already initialized in arm_early_init() before clock_init();
+     * do not re-initialize it here or the timer PPI gets masked. */
     platform_init();
 
     vfs_init();
@@ -79,6 +90,7 @@ void kmain(const struct srt_bootinfo *bi)
     thread_create("shell", (void (*)(void *))shell_thread_main, 0, 12288);
     if (platform_has_display()) {
         thread_create("dispsink", (void (*)(void *))disp_thread_main, 0, 32768);
+        thread_create("uimenu", ui_menu_thread, 0, 12288);
     }
     thread_create("net", (void (*)(void *))net_thread_main, 0, 8192);
     thread_create("housekeeping", housekeeping, 0, 4096);

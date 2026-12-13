@@ -46,6 +46,10 @@ R_ARM_MOVW_ABS_NC = 43
 R_ARM_MOVT_ABS = 44
 R_ARM_MOVW_PREL_NC = 45
 R_ARM_MOVT_PREL = 46
+R_ARM_THM_MOVW_ABS_NC = 47
+R_ARM_THM_MOVT_ABS = 48
+R_ARM_THM_MOVW_PREL_NC = 49
+R_ARM_THM_MOVT_PREL = 50
 
 DT_NULL, DT_REL, DT_RELSZ, DT_RELENT = 0, 17, 18, 19
 
@@ -76,6 +80,7 @@ DIR_ENTRIES = 16
 IMAGE_REL_BASED_ABSOLUTE = 0
 IMAGE_REL_BASED_HIGHLOW = 3
 IMAGE_REL_BASED_ARM_MOV32 = 5
+IMAGE_REL_BASED_THUMB_MOV32 = 7
 
 PAGE_SIZE = 0x1000
 
@@ -204,7 +209,23 @@ class Elf:
         return rels
 
 
-def build_pe(elf, subsystem, section_align, file_align=0x20):
+def pe_checksum(data):
+    """Standard PE32 optional header checksum (16-bit fold + length)."""
+    buf = bytearray(data)
+    e_lfanew = struct.unpack_from("<I", buf, 0x3C)[0]
+    ck_off = e_lfanew + 4 + 20 + 64
+    struct.pack_into("<I", buf, ck_off, 0)
+    if len(buf) % 2:
+        buf.append(0)
+    total = 0
+    for (w,) in struct.iter_unpack("<H", buf):
+        total += w
+        total = (total & 0xFFFF) + (total >> 16)
+    total = (total & 0xFFFF) + (total >> 16)
+    return (total + len(data)) & 0xFFFFFFFF
+
+
+def build_pe(elf, subsystem, section_align=0x1000, file_align=0x200):
     loads = sorted(elf.loads, key=lambda p: p["vaddr"])
     base = min(p["vaddr"] for p in loads)
     if base < section_align:
@@ -230,7 +251,12 @@ def build_pe(elf, subsystem, section_align, file_align=0x20):
             entries.append((IMAGE_REL_BASED_ARM_MOV32, off))
             used.add(off)
             used.add(off + 4)
-        elif typ in (R_ARM_MOVW_PREL_NC, R_ARM_MOVT_PREL):
+        elif typ == R_ARM_THM_MOVW_ABS_NC and by_off.get(off + 4) == R_ARM_THM_MOVT_ABS:
+            entries.append((IMAGE_REL_BASED_THUMB_MOV32, off))
+            used.add(off)
+            used.add(off + 4)
+        elif typ in (R_ARM_MOVW_PREL_NC, R_ARM_MOVT_PREL,
+                     R_ARM_THM_MOVW_PREL_NC, R_ARM_THM_MOVT_PREL):
             used.add(off)                      # PC relative: load address free
         else:
             raise ToolError("unsupported relocation R_ARM_%d at vaddr 0x%x"
@@ -364,6 +390,8 @@ def build_pe(elf, subsystem, section_align, file_align=0x20):
     for raw in raws:
         out += raw
     assert len(out) == raw_ptr, (len(out), raw_ptr)
+    e_lfanew = struct.unpack_from("<I", out, 0x3C)[0]
+    struct.pack_into("<I", out, e_lfanew + 4 + 20 + 64, pe_checksum(out))
     return bytes(out)
 
 
@@ -423,7 +451,8 @@ def verify_pe(data, expect_subsystem):
     if not names or names[0] != ".text":
         errs.append("first section is %r, expected .text" % (names[:1],))
     exec_secs = [s for s in info["sections"] if s["chars"] & IMAGE_SCN_MEM_EXECUTE]
-    if not any(s["va"] <= info["entry"] < s["va"] + s["vsize"] for s in exec_secs):
+    entry_addr = info["entry"] & ~1
+    if not any(s["va"] <= entry_addr < s["va"] + s["vsize"] for s in exec_secs):
         errs.append("entry 0x%x is outside every executable section"
                     % info["entry"])
     last_end = 0
@@ -465,7 +494,8 @@ def verify_pe(data, expect_subsystem):
                 target = page + (ent & 0xFFF)
                 if typ == IMAGE_REL_BASED_ABSOLUTE:
                     continue
-                if typ not in (IMAGE_REL_BASED_HIGHLOW, IMAGE_REL_BASED_ARM_MOV32):
+                if typ not in (IMAGE_REL_BASED_HIGHLOW, IMAGE_REL_BASED_ARM_MOV32,
+                               IMAGE_REL_BASED_THUMB_MOV32):
                     errs.append("reloc type %d at 0x%x" % (typ, target))
                 if not [s for s in info["sections"]
                         if s["va"] <= target < s["va"] + s["vsize"]]:
@@ -519,14 +549,14 @@ def _make_test_elf():
 
 def selftest():
     elf = Elf(_make_test_elf())
-    pe = build_pe(elf, IMAGE_SUBSYSTEM_EFI_APPLICATION, 0x20)
+    pe = build_pe(elf, IMAGE_SUBSYSTEM_EFI_APPLICATION, 0x1000)
     info, errs = verify_pe(pe, IMAGE_SUBSYSTEM_EFI_APPLICATION)
     names = [s["name"] for s in info["sections"]]
     checks = [
         (not errs, "verify errors: %s" % errs),
         (info["entry"] == 0x1000, "entry 0x%x != 0x1000" % info["entry"]),
         (info["reloc_count"] == 2, "relocs %d != 2" % info["reloc_count"]),
-        (info["size_image"] == align_up(0x2020 + 24, 0x20),
+        (info["size_image"] == align_up(0x2000 + 24, 0x1000) + 0x1000,
          "size_of_image 0x%x" % info["size_image"]),
         (names == [".text", ".data", ".reloc"], "sections %s" % names),
         (info["reloc_pages"] == 2, "reloc pages %d" % info["reloc_pages"]),
@@ -546,7 +576,7 @@ def main(argv):
     ap.add_argument("output", nargs="?")
     ap.add_argument("--subsystem", type=int,
                     default=IMAGE_SUBSYSTEM_EFI_APPLICATION)
-    ap.add_argument("--section-align", type=int, default=0x20)
+    ap.add_argument("--section-align", type=int, default=0x1000)
     ap.add_argument("--verify-only", action="store_true")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--selftest", action="store_true")

@@ -22,7 +22,7 @@ struct thread {
     u32 *stack_base;
     u32 stack_size;
     u32 pid;
-    u32 wake_at_ms;
+    u64 wake_at_ms;
     u32 cpu_ticks;
     u8 state;
     u8 prio;
@@ -42,6 +42,7 @@ void thread_exit_trampoline(void) __noreturn;
 struct thread *thread_current(void);
 struct thread *thread_find_pid(u32 pid);
 void sched_tick(void);
+void sched_preempt(void);
 void sched_dump(void);
 int sched_thread_count(void);
 

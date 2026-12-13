@@ -92,7 +92,7 @@ static int probe_wlan(struct driver *d) { (void)d; return wlan_init(); }
 static struct driver board_drivers[] = {
     { .name = "tegra-gpio", .cls = DRV_GPIO, .probe = probe_gpio },
     { .name = "tegra-i2c", .cls = DRV_I2C, .probe = probe_i2c },
-    { .name = "max77663", .cls = DRV_PMIC, .probe = probe_pmic },
+    { .name = PLATFORM_PMIC_NAME, .cls = DRV_PMIC, .probe = probe_pmic },
     { .name = "tegra-fuse", .cls = DRV_THERMAL, .probe = probe_fuse },
     { .name = "tegra-tsensor", .cls = DRV_THERMAL, .probe = probe_thermal },
     { .name = "sdhci", .cls = DRV_BLOCK, .probe = probe_sdmmc },
@@ -100,7 +100,7 @@ static struct driver board_drivers[] = {
     { .name = "ehci", .cls = DRV_USB, .probe = probe_usb },
     { .name = "input-core", .cls = DRV_INPUT, .probe = probe_input },
     { .name = "net-core", .cls = DRV_NET, .probe = probe_net },
-    { .name = "avastar-88w8797", .cls = DRV_WLAN, .probe = probe_wlan },
+    { .name = PLATFORM_WIFI_NAME, .cls = DRV_WLAN, .probe = probe_wlan },
 };
 
 void platform_init(void)

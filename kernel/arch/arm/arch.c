@@ -6,6 +6,8 @@
 #include <srtos/irq.h>
 #include <srtos/clock.h>
 
+#include <srtos/soc.h>
+
 void mmu_set_bootinfo(const struct srt_bootinfo *bi);
 void cmdline_set_bootinfo(const struct srt_bootinfo *bi);
 void uart_init_early(const struct srt_bootinfo *bi);
@@ -18,7 +20,7 @@ void arm_early_init(const struct srt_bootinfo *bi, u32 magic)
 
     printk("\n");
     printk("                    SurfaceRT_OS " SRTOS_VERSION "\n");
-    printk("     an ARMv7 kernel for the Microsoft Surface RT (Tegra 3)\n");
+    printk("     ARMv7 kernel for %s - %s\n", SRTOS_BOARD_NAME, SRTOS_SOC_NAME);
     printk("\n");
 
     if (magic != SRT_BOOT_MAGIC || !bi || bi->magic != SRT_BOOT_MAGIC) {

@@ -17,9 +17,20 @@ title SurfaceRT_OS build
 setlocal
 cd /d "%~dp0"
 
-set "PYCMD=python"
+set "PYCMD="
 where py >nul 2>nul
 if not errorlevel 1 set "PYCMD=py -3"
+if not defined PYCMD (
+    where python >nul 2>nul
+    if not errorlevel 1 (
+        python --version >nul 2>nul
+        if not errorlevel 1 set "PYCMD=python"
+    )
+)
+if not defined PYCMD (
+    if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "PYCMD=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+)
+if not defined PYCMD goto no_python
 
 %PYCMD% --version >nul 2>nul
 if errorlevel 1 goto no_python

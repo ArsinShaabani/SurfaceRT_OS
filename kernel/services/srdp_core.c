@@ -162,7 +162,14 @@ static void rect_raw_data(struct srdp_sink *s, const struct srdp_rect_data *rd,
 
 static void rect_complete(struct srdp_sink *s)
 {
-    if (s->rect.encoding == SRDP_ENC_RLE) {
+    if (s->rect.encoding == SRDP_ENC_RAW) {
+        u32 bytes = (u32)s->rect.w * s->rect.h * 4u;
+        if (s->rect.received < bytes) {
+            s->rect.active = 0;
+            s->dropped_rects++;
+            return;
+        }
+    } else if (s->rect.encoding == SRDP_ENC_RLE) {
         u32 pixels = (u32)s->rect.w * s->rect.h;
         u32 *scratch;
         u32 row;

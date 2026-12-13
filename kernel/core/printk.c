@@ -6,11 +6,49 @@
 #include <srtos/irq.h>
 
 #define MAX_CONSOLES 8
+#define DMESG_CAP 32768u
 
 static struct console *consoles[MAX_CONSOLES];
 static int nr_consoles;
 static int log_level = LOG_INFO;
 static spinlock_t log_lock = SPINLOCK_INIT;
+static char dmesg_ring[DMESG_CAP];
+static u32 dmesg_head;
+static u32 dmesg_len;
+
+static void dmesg_append(const char *s, u32 len)
+{
+    u32 i;
+    for (i = 0; i < len; i++) {
+        dmesg_ring[dmesg_head] = s[i];
+        dmesg_head = (dmesg_head + 1u) % DMESG_CAP;
+        if (dmesg_len < DMESG_CAP) {
+            dmesg_len++;
+        }
+    }
+}
+
+void dmesg_dump(void)
+{
+    u32 i, start;
+    char buf[256];
+    u32 pos = 0;
+
+    if (!dmesg_len) {
+        return;
+    }
+    start = (dmesg_head + DMESG_CAP - dmesg_len) % DMESG_CAP;
+    for (i = 0; i < dmesg_len; i++) {
+        buf[pos++] = dmesg_ring[(start + i) % DMESG_CAP];
+        if (pos == sizeof(buf)) {
+            console_write(buf, pos);
+            pos = 0;
+        }
+    }
+    if (pos) {
+        console_write(buf, pos);
+    }
+}
 
 void console_register(struct console *c)
 {
@@ -106,6 +144,7 @@ static void emit(const char *s, u32 len)
     if (!len) {
         return;
     }
+    dmesg_append(s, len);
     console_write(s, len);
 }
 

@@ -1,8 +1,8 @@
 /*
- * Minimal UEFI definitions for the SurfaceRT_OS loader.
+ * Minimal UEFI definitions for the SurfaceRT_OS loader (ARM32 / ARMNT ABI).
  *
- * Only the pieces we actually call are typed; every other table slot is kept
- * as a placeholder so that the struct offsets match the UEFI 2.x spec exactly.
+ * UINTN / EFI_STATUS / EFI_TPL are 32-bit (`size_t`) on ARMv7-A UEFI, and
+ * EFI_ERROR() checks the architecture MSB (bit 31 on 32-bit, never bit 63).
  */
 #ifndef SRTOS_EFI_H
 #define SRTOS_EFI_H
@@ -12,33 +12,39 @@
 
 #define EFIAPI
 
-#define EFI_ERROR(err) ((int64_t)(err) < 0)
-#define EFI_SUCCESS 0
-#define EFI_LOAD_ERROR 1
-#define EFI_INVALID_PARAMETER 2
-#define EFI_UNSUPPORTED 3
-#define EFI_BUFFER_TOO_SMALL 5
-#define EFI_NOT_FOUND 14
-#define EFI_ABORTED 21
+typedef size_t efi_status;
+typedef void *efi_handle;
+typedef size_t efi_tpl;
+
+#define EFI_HIGH_BIT ((efi_status)1u << (sizeof(efi_status) * 8u - 1u))
+#define EFI_ERROR(err) (((efi_status)(err) & EFI_HIGH_BIT) != 0)
+#define EFI_SUCCESS 0u
+#define EFI_LOAD_ERROR (EFI_HIGH_BIT | 1u)
+#define EFI_INVALID_PARAMETER (EFI_HIGH_BIT | 2u)
+#define EFI_UNSUPPORTED (EFI_HIGH_BIT | 3u)
+#define EFI_BUFFER_TOO_SMALL (EFI_HIGH_BIT | 5u)
+#define EFI_NOT_READY (EFI_HIGH_BIT | 6u)
+#define EFI_NOT_FOUND (EFI_HIGH_BIT | 14u)
+#define EFI_ABORTED (EFI_HIGH_BIT | 21u)
 
 #define EFI_PAGE_SIZE 4096u
-#define EFI_SIZE_TO_PAGES(sz) (((sz) + EFI_PAGE_SIZE - 1) / EFI_PAGE_SIZE)
+#define EFI_SIZE_TO_PAGES(sz) (((sz) + EFI_PAGE_SIZE - 1u) / EFI_PAGE_SIZE)
 
-#define EFI_ALLOCATE_ANY_PAGES 0
-#define EFI_ALLOCATE_MAX_ADDRESS 1
-#define EFI_ALLOCATE_ADDRESS 2
+#define EFI_ALLOCATE_ANY_PAGES 0u
+#define EFI_ALLOCATE_MAX_ADDRESS 1u
+#define EFI_ALLOCATE_ADDRESS 2u
 
-#define EFI_LOADER_DATA 2
-#define EFI_CONVENTIONAL_MEMORY 7
-#define EFI_ACPI_RECLAIM_MEMORY 9
+#define EFI_LOADER_DATA 2u
+#define EFI_CONVENTIONAL_MEMORY 7u
+#define EFI_ACPI_RECLAIM_MEMORY 9u
 
-#define EFI_OPEN_MODE_READ 0x1
-#define EFI_OPEN_MODE_WRITE 0x2
+#define EFI_OPEN_MODE_READ 0x1ull
+#define EFI_OPEN_MODE_WRITE 0x2ull
 #define EFI_OPEN_MODE_CREATE 0x8000000000000000ull
 
-typedef uint64_t efi_status;
-typedef void *efi_handle;
-typedef uint64_t efi_tpl;
+#define EFI_RESET_COLD 0u
+#define EFI_RESET_WARM 1u
+#define EFI_RESET_SHUTDOWN 2u
 
 typedef struct {
     uint32_t data1;
@@ -56,10 +62,17 @@ typedef struct {
 } efi_table_header;
 
 typedef struct {
-    uint16_t year, month, day, hour, minute, second, pad1, nanosecond;
+    uint16_t year;
+    uint8_t month;
+    uint8_t day;
+    uint8_t hour;
+    uint8_t minute;
+    uint8_t second;
+    uint8_t pad1;
+    uint32_t nanosecond;
     int16_t timezone;
     uint8_t daylight;
-    uint8_t pad2[3];
+    uint8_t pad2;
 } efi_time;
 
 typedef struct {
@@ -86,6 +99,18 @@ typedef struct {
     uint32_t image_data_type;
     void *unload;
 } efi_loaded_image;
+
+typedef struct {
+    uint16_t scan_code;
+    uint16_t unicode_char;
+} efi_input_key;
+
+typedef struct efi_simple_text_input efi_simple_text_input;
+struct efi_simple_text_input {
+    efi_status (*reset)(efi_simple_text_input *, uint8_t);
+    efi_status (*read_key_stroke)(efi_simple_text_input *, efi_input_key *);
+    void *wait_for_key;
+};
 
 typedef struct efi_simple_text_output efi_simple_text_output;
 struct efi_simple_text_output {
@@ -143,9 +168,9 @@ typedef struct {
     uint32_t max_mode;
     uint32_t mode;
     efi_gop_mode_info *info;
-    uint64_t size_of_info;
+    size_t size_of_info;
     uint64_t frame_buffer_base;
-    uint64_t frame_buffer_size;
+    size_t frame_buffer_size;
 } efi_gop_mode;
 
 typedef struct {
@@ -210,18 +235,35 @@ struct efi_boot_services {
     void *create_event_ex;
 };
 
+typedef struct efi_runtime_services efi_runtime_services;
+struct efi_runtime_services {
+    efi_table_header hdr;
+    void *get_time;
+    void *set_time;
+    void *get_wakeup_time;
+    void *set_wakeup_time;
+    void *set_virtual_address_map;
+    void *convert_pointer;
+    void *get_variable;
+    void *get_next_variable_name;
+    void *set_variable;
+    void *get_next_high_monotonic_count;
+    void (*reset_system)(uint32_t reset_type, efi_status status,
+                         size_t data_size, void *reset_data);
+};
+
 typedef struct efi_system_table efi_system_table;
 struct efi_system_table {
     efi_table_header hdr;
     uint16_t *firmware_vendor;
     uint32_t firmware_revision;
     efi_handle console_in_handle;
-    void *con_in;
+    efi_simple_text_input *con_in;
     efi_handle console_out_handle;
     efi_simple_text_output *con_out;
     efi_handle standard_error_handle;
     efi_simple_text_output *std_err;
-    void *runtime_services;
+    efi_runtime_services *runtime_services;
     efi_boot_services *boot_services;
     size_t number_of_table_entries;
     void *configuration_table;
@@ -230,9 +272,12 @@ struct efi_system_table {
 /* {9042a9de-23dc-4a38-96fb-7aded080516a} */
 #define EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID \
     { 0x9042a9de, 0x23dc, 0x4a38, { 0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a } }
-/* {964e5b22-6459-11d2-8e39-00a0c969723b} */
+/* {5b1b31a1-9562-11d2-8e3f-00a0c969723b} */
 #define EFI_LOADED_IMAGE_PROTOCOL_GUID \
     { 0x5b1b31a1, 0x9562, 0x11d2, { 0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
+/* {09576e91-6d3f-11d2-8e39-00a0c969723b} */
+#define EFI_DEVICE_PATH_PROTOCOL_GUID \
+    { 0x09576e91, 0x6d3f, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
 /* {964e5b22-6459-11d2-8e39-00a0c969723b} */
 #define EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID \
     { 0x964e5b22, 0x6459, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }

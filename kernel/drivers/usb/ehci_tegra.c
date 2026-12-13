@@ -1,13 +1,13 @@
 /*
- * SurfaceRT_OS - Tegra 3 EHCI host controller + USB HID boot keyboard
+ * SurfaceRT_OS - Tegra EHCI host controller + USB HID boot keyboard
  *
- * Bring-up: clock/power the UTMI pads, reset the controller, build the
- * asynchronous queue head list, reset the root port, enumerate the device with
- * control transfers and poll the HID interrupt endpoint from a kernel thread.
+ * Uses the real Tegra ChipIdea/EHCI register layout:
+ *   CAP base = TEGRA_USB_BASE(n) + 0x100
+ *   OP  base = CAP base + (readl(CAP) & 0xFF)
+ *   USBMODE  = OP + 0x68 (must set 0x3 = Host Mode after controller reset)
  *
- * The transfer engine uses one qTD chain per transfer with the "interrupt on
- * complete" bit set and polls the status register; that is slower than
- * interrupts but cannot wedge the kernel on a misbehaving device.
+ * Performs proper D-cache clean/invalidate around DMA descriptors & buffers
+ * and checks CAR clock/reset before touching USB1/USB3 MMIO.
  */
 #include <srtos/kernel.h>
 #include <srtos/mm.h>
@@ -16,11 +16,11 @@
 #include <srtos/clock.h>
 #include <srtos/arch.h>
 #include <srtos/string.h>
-#include <srtos/irq.h>
+#include <srtos/gpio.h>
 #include <srtos/soc.h>
 
-#define USB1_BASE TEGRA_USB_BASE(0) /* xHCI-less EHCI instance on T30     */
-#define USB_TIMEOUT_MS 200
+#define USB_TIMEOUT_MS 200u
+#define TEGRA_EHCI_USBMODE 0x68u
 
 struct __packed qtd {
     u32 next;
@@ -38,27 +38,27 @@ struct __packed qh {
     u32 alt_qtd;
     u32 token;
     u32 buf[5];
+    u32 pad[4]; /* pad to 64 bytes for clean 32/64B cache-line alignment */
 };
 
+static uptr g_cap_base;
+static uptr g_op_base;
 static struct qh *g_async_head;
-static struct qtd *g_qtd_pool;
+static struct qh *g_ep0_qh;
+static struct qtd *g_qtd;
+static u8 *g_dma;
 static int g_usb_ready;
 static int g_kbd_addr = -1;
 static int g_kbd_ep, g_kbd_mps, g_kbd_iface;
 
-static inline u32 usb_rd(u32 off)
+static inline u32 usb_rd(u32 op_off)
 {
-    return readl(USB1_BASE + off);
+    return readl(g_op_base + op_off);
 }
 
-static inline void usb_wr(u32 off, u32 v)
+static inline void usb_wr(u32 op_off, u32 v)
 {
-    writel(v, USB1_BASE + off);
-}
-
-static void usb_delay_ms(u32 ms)
-{
-    mdelay(ms);
+    writel(v, g_op_base + op_off);
 }
 
 static int usb_wait(u32 mask, u32 value, u32 timeout_ms)
@@ -74,22 +74,30 @@ static int usb_wait(u32 mask, u32 value, u32 timeout_ms)
 
 static int usb_controller_reset(void)
 {
-    usize cap = usb_rd(EHCI_CAPLENGTH) & 0xFF;
-    (void)cap;
+    u32 caplen = readl(g_cap_base) & 0xFFu;
+    u32 start;
 
-    usb_wr(EHCI_USBCMD, 0);
-    usb_delay_ms(5);
-    usb_wr(EHCI_USBCMD, EHCI_USBCMD_RST);
-    usb_delay_ms(10);
-    if (usb_wait(EHCI_USBCMD_RST, 0, 250) != 0) {
-        return -1;
+    if (caplen < 0x20u || caplen > 0x80u) {
+        caplen = 0x40u;
     }
+    g_op_base = g_cap_base + caplen;
+
+    usb_wr(EHCI_USBCMD, usb_rd(EHCI_USBCMD) & ~EHCI_USBCMD_RUN);
+    (void)usb_wait(EHCI_USBSTS_HALTED, EHCI_USBSTS_HALTED, 50);
+    usb_wr(EHCI_USBCMD, EHCI_USBCMD_RST);
+    start = (u32)clock_uptime_ms();
+    while (usb_rd(EHCI_USBCMD) & EHCI_USBCMD_RST) {
+        if ((u32)clock_uptime_ms() - start > 250u) {
+            return -1;
+        }
+    }
+
+    /* Tegra ChipIdea EHCI requires explicit Host Mode selection after reset. */
+    usb_wr(TEGRA_EHCI_USBMODE, 0x03u);
+    mdelay(2);
+
     usb_wr(EHCI_USBINTR, 0);
     usb_wr(EHCI_CTRLDSSEGMENT, 0);
-    usb_wr(EHCI_USBCMD, EHCI_USBCMD_RUN | EHCI_USBCMD_PSE | EHCI_USBCMD_ASE);
-    if (usb_wait(EHCI_USBSTS_HALTED, 0, 100) != 0) {
-        return -1;
-    }
     return 0;
 }
 
@@ -97,17 +105,37 @@ static int usb_build_lists(void)
 {
     if (!g_async_head) {
         g_async_head = (struct qh *)pmm_alloc_zeroed(1);
-        g_qtd_pool = (struct qtd *)pmm_alloc_zeroed(1);
+        g_ep0_qh = (struct qh *)pmm_alloc_zeroed(1);
+        g_qtd = (struct qtd *)pmm_alloc_zeroed(1);
+        g_dma = (u8 *)pmm_alloc_zeroed(1);
     }
-    if (!g_async_head || !g_qtd_pool) {
+    if (!g_async_head || !g_ep0_qh || !g_qtd || !g_dma) {
         return -1;
     }
-    memset(g_async_head, 0, 64);
-    g_async_head->horiz_link = (u32)(uptr)g_async_head | BIT(1); /* QH, self */
-    g_async_head->ep_char = (64u << 16) | (2u << 12) | 0x40u;    /* 64B, high */
-    g_async_head->ep_cap = (1u << 30) | (0xFFu << 16) | (1u << 15) | 0x40u;
-    g_async_head->next_qtd = 1; /* terminate */
+
+    memset(g_async_head, 0, sizeof(*g_async_head));
+    memset(g_ep0_qh, 0, sizeof(*g_ep0_qh));
+
+    /* Circular async schedule: g_async_head (H-bit) -> g_ep0_qh -> g_async_head */
+    g_ep0_qh->horiz_link = (u32)(uptr)g_async_head | BIT(1);
+    g_ep0_qh->next_qtd = 1u;
+    g_ep0_qh->alt_qtd = 1u;
+
+    g_async_head->horiz_link = (u32)(uptr)g_ep0_qh | BIT(1);
+    g_async_head->ep_char = BIT(15) | (64u << 16) | (2u << 12); /* H=1, HS */
+    g_async_head->ep_cap = (1u << 30);
+    g_async_head->next_qtd = 1u;
+    g_async_head->alt_qtd = 1u;
+    g_async_head->token = BIT(6); /* halted dummy head */
+
+    dcache_clean_range((uptr)g_async_head, (uptr)g_async_head + 64u);
+    dcache_clean_range((uptr)g_ep0_qh, (uptr)g_ep0_qh + 64u);
+
     usb_wr(EHCI_ASYNCLISTADDR, (u32)(uptr)g_async_head);
+    usb_wr(EHCI_USBCMD, EHCI_USBCMD_RUN | EHCI_USBCMD_ASE);
+    if (usb_wait(EHCI_USBSTS_HALTED, 0, 100) != 0) {
+        return -1;
+    }
     return 0;
 }
 
@@ -115,17 +143,18 @@ static void usb_port_power(int port)
 {
     u32 v = usb_rd(EHCI_PORTSC(port));
     usb_wr(EHCI_PORTSC(port), (v & ~EHCI_PORTSC_OWNER) | EHCI_PORTSC_POWER);
-    usb_delay_ms(20);
+    mdelay(20);
 }
 
 static int usb_port_reset(int port)
 {
     u32 v = usb_rd(EHCI_PORTSC(port));
-    usb_wr(EHCI_PORTSC(port), (v & ~EHCI_PORTSC_OWNER) | EHCI_PORTSC_RESET);
-    usb_delay_ms(50);
+    usb_wr(EHCI_PORTSC(port),
+           (v & ~(EHCI_PORTSC_OWNER | EHCI_PORTSC_ENABLE)) | EHCI_PORTSC_RESET);
+    mdelay(50);
     v = usb_rd(EHCI_PORTSC(port));
     usb_wr(EHCI_PORTSC(port), v & ~EHCI_PORTSC_RESET);
-    usb_delay_ms(20);
+    mdelay(20);
     v = usb_rd(EHCI_PORTSC(port));
     if (!(v & EHCI_PORTSC_ENABLE)) {
         pr_warn("usb: port %d did not enable (portsc=0x%08x)\n", port, v);
@@ -134,63 +163,63 @@ static int usb_port_reset(int port)
     return 0;
 }
 
-#define QTD_PID_OUT 0xE1u
-#define QTD_PID_IN 0x69u
-#define QTD_PID_SETUP 0x2Du
-#define QTD_ACTIVE 0x80u
+#define QTD_PID_OUT   (0u << 8)
+#define QTD_PID_IN    (1u << 8)
+#define QTD_PID_SETUP (2u << 8)
+#define QTD_STATUS_ACTIVE BIT(7)
+#define QTD_STATUS_HALTED BIT(6)
 
-static u8 *g_dma;          /* 4 KiB scratch: setup packet + data stage */
-static struct qtd *g_qtd;  /* three qTDs, used as a chain */
-static struct qh *g_ep0_qh;
-
-static void qtd_init(struct qtd *q, u8 pid, u32 bytes, void *buf, int ioc,
+static void qtd_init(struct qtd *q, u32 pid, u32 bytes, void *buf, int ioc,
                      int toggle)
 {
     memset(q, 0, sizeof(*q));
-    q->next = 1; /* terminate */
-    q->token = pid | (3u << 3) | ((u32)(ioc ? 1 : 0) << 6) |
-               ((bytes & 0x7FFF) << 16) | ((u32)(toggle ? 1 : 0) << 31);
+    q->next = 1u;
+    q->alt_next = 1u;
+    q->token = QTD_STATUS_ACTIVE | pid | (3u << 10) |
+               ((u32)(ioc ? 1 : 0) << 15) | ((bytes & 0x7FFFu) << 16) |
+               ((u32)(toggle ? 1 : 0) << 31);
     q->buf[0] = (u32)(uptr)buf;
 }
 
 static int qh_wait_idle(u32 timeout_ms)
 {
     u32 start = (u32)clock_uptime_ms();
-    while (g_ep0_qh->token & QTD_ACTIVE) {
+    for (;;) {
+        dcache_invalidate_range((uptr)g_ep0_qh, (uptr)g_ep0_qh + 64u);
+        if (!(g_ep0_qh->token & QTD_STATUS_ACTIVE)) {
+            return 0;
+        }
         if ((u32)clock_uptime_ms() - start > timeout_ms) {
             return -1;
         }
     }
-    return 0;
 }
 
 static int usb_control(int addr, int mps, u8 request_type, u8 request,
                        u16 value, u16 index, void *data, u16 len)
 {
     u8 *setup = g_dma;
-    u8 *stage = g_dma + 64;
+    u8 *stage = g_dma + 64u;
     struct qtd *q_setup = &g_qtd[0];
     struct qtd *q_data = &g_qtd[1];
     struct qtd *q_status = &g_qtd[2];
-    int in = (request_type & 0x80) ? 1 : 0;
+    int in = (request_type & 0x80u) ? 1 : 0;
 
     setup[0] = request_type;
     setup[1] = request;
-    setup[2] = (u8)(value & 0xFF);
+    setup[2] = (u8)(value & 0xFFu);
     setup[3] = (u8)(value >> 8);
-    setup[4] = (u8)(index & 0xFF);
+    setup[4] = (u8)(index & 0xFFu);
     setup[5] = (u8)(index >> 8);
-    setup[6] = (u8)(len & 0xFF);
+    setup[6] = (u8)(len & 0xFFu);
     setup[7] = (u8)(len >> 8);
 
     if (len && !in && data) {
         memcpy(stage, data, len);
     }
-    if (qh_wait_idle(USB_TIMEOUT_MS) != 0) {
-        return -1;
-    }
+    dcache_clean_invalidate_range((uptr)g_dma, (uptr)g_dma + 512u);
 
-    qtd_init(q_setup, QTD_PID_SETUP, 8, setup, 0, 0);
+    qtd_init(q_setup, QTD_PID_SETUP, 8u, setup, 0, 0);
     if (len) {
         qtd_init(q_data, in ? QTD_PID_IN : QTD_PID_OUT, len, stage, 0, 1);
         q_setup->next = (u32)(uptr)q_data;
@@ -200,28 +229,27 @@ static int usb_control(int addr, int mps, u8 request_type, u8 request,
         qtd_init(q_status, in ? QTD_PID_OUT : QTD_PID_IN, 0, 0, 1, 1);
         q_setup->next = (u32)(uptr)q_status;
     }
+    dcache_clean_range((uptr)g_qtd, (uptr)g_qtd + 3u * sizeof(struct qtd));
 
-    g_ep0_qh->ep_char = ((u32)mps << 16) | ((u32)addr << 8) | 0x40u;
-    g_ep0_qh->ep_cap = ((u32)mps << 16) | (1u << 14) | 0x40u;
-    g_ep0_qh->next_qtd = 1;
-    g_ep0_qh->alt_qtd = 1;
-    g_ep0_qh->token = 0;
-    g_ep0_qh->horiz_link = (u32)(uptr)g_ep0_qh | BIT(1);
-
-    /* hand the chain to the controller */
+    g_ep0_qh->horiz_link = (u32)(uptr)g_async_head | BIT(1);
+    g_ep0_qh->ep_char = ((u32)mps << 16) | BIT(14) | (2u << 12) |
+                        ((u32)addr & 0x7Fu);
+    g_ep0_qh->ep_cap = (1u << 30);
+    g_ep0_qh->cur_qtd = 0;
     g_ep0_qh->next_qtd = (u32)(uptr)q_setup;
-    __asm__ __volatile__("dsb" ::: "memory");
-    g_ep0_qh->token = QTD_ACTIVE << 24; /* status byte in the overlay */
-    __asm__ __volatile__("dsb" ::: "memory");
+    g_ep0_qh->alt_qtd = 1u;
+    g_ep0_qh->token = 0;
+    dcache_clean_range((uptr)g_ep0_qh, (uptr)g_ep0_qh + 64u);
 
     if (qh_wait_idle(USB_TIMEOUT_MS) != 0) {
-        pr_debug("usb: control transfer timed out (req %u)\n", request);
+        pr_debug("usb: control timeout (req %u)\n", request);
         return -1;
     }
-    if ((g_ep0_qh->token >> 24) & 0x40) { /* halted */
+    if (g_ep0_qh->token & QTD_STATUS_HALTED) {
         return -1;
     }
     if (len && in && data) {
+        dcache_invalidate_range((uptr)stage, (uptr)stage + len);
         memcpy(data, stage, len);
     }
     return 0;
@@ -279,25 +307,24 @@ static void usb_scan_configuration(int addr, int mps, const u8 *cfg, u32 len)
         if (dlen < 2) {
             break;
         }
-        if (dtype == 4 && pos + 9 <= len) { /* interface */
+        if (dtype == 4 && pos + 9 <= len) {
             const struct usb_iface_desc *ifd =
                 (const struct usb_iface_desc *)(cfg + pos);
             iface = ifd->number;
-            if (ifd->cls == 3) { /* HID */
-                pr_info("usb: HID interface %d, protocol %d\n", ifd->number,
+            if (ifd->cls == 3) {
+                pr_info("usb: HID interface %d (proto %d)\n", ifd->number,
                         ifd->proto);
             }
-        } else if (dtype == 5 && pos + 7 <= len) { /* endpoint */
+        } else if (dtype == 5 && pos + 7 <= len) {
             const struct usb_ep_desc *ep = (const struct usb_ep_desc *)(cfg + pos);
-            if ((ep->attributes & 0x03) == 3) { /* interrupt */
-                if (g_kbd_addr < 0) {
-                    g_kbd_addr = addr;
-                    g_kbd_ep = ep->address;
-                    g_kbd_mps = ep->max_packet;
-                    g_kbd_iface = iface;
-                    pr_info("usb: keyboard endpoint 0x%02x, %u bytes, %u ms\n",
-                            ep->address, ep->max_packet, ep->interval);
-                }
+            if ((ep->attributes & 0x03) == 3 && g_kbd_addr < 0 && iface >= 0) {
+                g_kbd_addr = addr;
+                g_kbd_ep = ep->address;
+                g_kbd_mps = ep->max_packet;
+                g_kbd_iface = iface;
+                (void)mps;
+                pr_info("usb: HID ep 0x%02x (%u B, %u ms)\n",
+                        ep->address, ep->max_packet, ep->interval);
             }
         }
         pos += dlen;
@@ -346,8 +373,7 @@ static int usb_enumerate_port(int port)
         }
     }
     if (g_kbd_addr == 1) {
-        /* boot protocol: byte 0 = modifiers, byte 2..7 = key codes */
-        usb_control(1, mps, 0x21, 11, 0, g_kbd_iface, 0, 0);
+        usb_control(1, mps, 0x21, 11, 0, (u16)g_kbd_iface, 0, 0);
     }
     return 0;
 }
@@ -363,13 +389,14 @@ static void usb_kbd_thread(void *arg)
     for (;;) {
         u8 report[8];
         memset(report, 0, sizeof(report));
-        if (usb_control(g_kbd_addr, 8, 0xA1, 1, 0, g_kbd_iface, report,
-                        sizeof(report)) == 0) {
+        if (usb_control(g_kbd_addr, 64, 0xA1, 1, 0x0100, (u16)g_kbd_iface,
+                        report, sizeof(report)) == 0) {
+            u8 mods = report[0];
             for (i = 2; i < 8; i++) {
                 if (report[i] && report[i] != last[i]) {
-                    input_report_key(report[i], 1);
+                    input_report_key_mod(report[i], mods, 1);
                 } else if (!report[i] && last[i]) {
-                    input_report_key(last[i], 0);
+                    input_report_key_mod(last[i], mods, 0);
                 }
             }
             memcpy(last, report, sizeof(last));
@@ -380,33 +407,29 @@ static void usb_kbd_thread(void *arg)
 
 int usb_init(void)
 {
-    int port;
+#ifdef PLATFORM_GPIO_USB3_VBUS
+    gpio_direction_output(PLATFORM_GPIO_USB3_VBUS, 1);
+#endif
+    /* Surface 2 external USB-A port may sit on USB1 or USB3; probe USB1 first,
+     * then USB3 if clocked. */
+    if (tegra_dev_accessible(TEGRA_CLK_USB1)) {
+        g_cap_base = TEGRA_USB_BASE(0) + TEGRA_USB_CAP_OFFSET;
+    } else if (tegra_dev_accessible(TEGRA_CLK_USB3)) {
+        g_cap_base = TEGRA_USB_BASE(2) + TEGRA_USB_CAP_OFFSET;
+    } else {
+        pr_info("usb: EHCI controllers unclocked\n");
+        return -1;
+    }
 
-    if (!g_dma) {
-        g_dma = (u8 *)pmm_alloc_zeroed(1);
-        g_qtd = (struct qtd *)pmm_alloc_zeroed(1);
-        g_ep0_qh = (struct qh *)pmm_alloc_zeroed(1);
-    }
-    if (!g_dma || !g_qtd || !g_ep0_qh) {
-        return -1;
-    }
-    if (usb_controller_reset() != 0) {
-        pr_warn("usb: EHCI controller did not come out of reset\n");
-        return -1;
-    }
-    if (usb_build_lists() != 0) {
+    if (usb_controller_reset() != 0 || usb_build_lists() != 0) {
+        pr_warn("usb: EHCI controller reset/init failed\n");
         return -1;
     }
     g_usb_ready = 1;
-
-    for (port = 0; port < 1; port++) {
-        if (usb_enumerate_port(port) == 0) {
-            break;
-        }
-    }
+    (void)usb_enumerate_port(0);
     if (g_kbd_addr > 0) {
         thread_create("usbkbd", usb_kbd_thread, 0, 4096);
     }
-    pr_info("usb: EHCI host ready\n");
+    pr_info("usb: EHCI host ready @ 0x%08x\n", (u32)(g_cap_base - TEGRA_USB_CAP_OFFSET));
     return 0;
 }

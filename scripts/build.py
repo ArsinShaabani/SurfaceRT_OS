@@ -54,7 +54,10 @@ BOOT_SOURCES = ["boot/loader.c", "boot/elfload.c", "kernel/lib/vsnprintf.c",
 
 
 def boot_flags(cross_dir):
-    return COMMON_ARM + [
+    # UEFI ARMNT (0x01C4) executes Thumb-2 code cleanly; keep interwork on so
+    # the loader can jump to the ARM-mode kernel entry point via BLX.
+    flags = [f for f in COMMON_ARM if f not in ("-mcpu=cortex-a9", "-marm")]
+    return ["-march=armv7-a", "-mthumb", "-mthumb-interwork"] + flags + [
         "-fshort-wchar", "-fPIC", "-fvisibility=hidden", "-fno-plt",
         "-Os", "-g",
         "-I" + str(ROOT / "boot"),
@@ -185,6 +188,17 @@ def resolve_host_cc(explicit=None):
         found = shutil.which(name)
         if found:
             return found
+    if IS_WINDOWS:
+        local = os.environ.get("LOCALAPPDATA", "")
+        for pat in (
+            os.path.join(local, "Microsoft", "WinGet", "Packages",
+                         "BrechtSanders.WinLibs*", "mingw64", "bin", "gcc.exe"),
+            r"C:\msys64\mingw64\bin\gcc.exe",
+            r"C:\msys64\ucrt64\bin\gcc.exe",
+        ):
+            hits = sorted(glob.glob(pat))
+            if hits:
+                return hits[0]
     return None
 
 
@@ -403,7 +417,8 @@ def build_sim(build, verbose, host_cc=None):
                                    for s in sources):
         print("    up to date")
         return 0
-    run([cc] + host_flags(cc) + ["-o", str(target)] + [str(s) for s in sources],
+    extra_libs = ["-lws2_32"] if (IS_WINDOWS and "cl" not in Path(cc).name.lower()) else []
+    run([cc] + host_flags(cc) + ["-o", str(target)] + [str(s) for s in sources] + extra_libs,
         quiet=not verbose)
     print("    -> %s" % target.relative_to(ROOT))
     return 0
@@ -422,8 +437,12 @@ def build_tests(build, verbose, host_cc=None, run_tests=True):
                ROOT / "kernel" / "lib" / "vsnprintf.c",
                ROOT / "kernel" / "core" / "heap.c",
                ROOT / "kernel" / "services" / "srdp_core.c",
+               ROOT / "kernel" / "arch" / "arm" / "cache.c",
+               ROOT / "kernel" / "drivers" / "input" / "input.c",
+               ROOT / "kernel" / "net" / "net.c",
                ROOT / "boot" / "elfload.c"]
-    run([cc] + host_flags(cc) + ["-o", str(target)] + [str(s) for s in sources],
+    extra_libs = ["-lws2_32"] if (IS_WINDOWS and "cl" not in Path(cc).name.lower()) else []
+    run([cc] + host_flags(cc) + ["-o", str(target)] + [str(s) for s in sources] + extra_libs,
         quiet=not verbose)
     if run_tests:
         kernel = Path(build) / "kernel" / "KERNEL.ELF"

@@ -1,45 +1,55 @@
 /*
- * SurfaceRT_OS - UEFI loader for the Surface RT (NVIDIA Tegra 3 / ARMv7-A)
+ * SurfaceRT_OS - UEFI loader for Surface 2 (Tegra 4) & Surface RT (Tegra 3)
  *
  * Responsibilities, in order:
  *   1. talk to the firmware (console, GOP, SimpleFileSystem)
- *   2. read /SRTOS/BOOT.CFG and /SRTOS/KERNEL.ELF from the EFI system partition
- *   3. place the kernel at a page aligned physical address and relocate it
- *   4. build a self contained srt_bootinfo (memory map, framebuffer, clocks)
- *   5. ExitBootServices() and hand over to the kernel
+ *   2. read /SRTOS/BOOT.CFG, /SRTOS/DEFAULT and /SRTOS/KERNEL.ELF from the ESP
+ *   3. optionally present a short boot menu (SurfaceRT_OS / Safe Mode / Windows)
+ *   4. place the kernel at a page-aligned physical address and relocate it
+ *   5. build srt_bootinfo, ExitBootServices(), flush caches, jump to kernel
  *
- * After ExitBootServices nothing here may call firmware code any more, so all
- * diagnostics from that point on go straight to the Tegra UART register block.
+ * After ExitBootServices() no firmware code may be called; diagnostics from
+ * that point go directly to UART-A only if CAR confirms it is clocked/unreset.
  */
 #include "efi.h"
 #include "elfload.h"
 #include <srtos/bootinfo.h>
 #include <srtos/string.h>
 
-#define LOADER_VERSION "srtos-loader 1.0"
-#define BOOT_DIR L"\\SRTOS"
+#define LOADER_VERSION "srtos-loader 1.1"
 #define DEFAULT_KERNEL_BASE 0x82000000ull
 
-/* Tegra 3 UART-A (debug console).  Clocked at 2.6 MHz by the bootloader. */
-#define TEGRA_UART_A 0x70006000u
-#define UART_THR 0x00
-#define UART_LSR 0x14
-#define UART_LSR_THRE 0x20
+/* Tegra CAR & UART-A (post-ExitBootServices diagnostics only). */
+#define TEGRA_CAR_BASE      0x60006000u
+#define CAR_RST_DEVICES_L   0x004u
+#define CAR_CLK_OUT_ENB_L   0x010u
+#define TEGRA_UART_A        0x70006000u
+#define UART_THR            0x00u
+#define UART_LSR            0x14u
+#define UART_LSR_THRE       0x20u
 
 static efi_system_table *g_st;
 static efi_boot_services *g_bs;
 static efi_simple_text_output *g_con;
+static efi_simple_text_input *g_con_in;
 static efi_handle g_image_handle;
 static struct srt_framebuffer g_fb;
 static u32 g_uart_ready;
 
 /* ------------------------------------------------------------------ output --- */
-static void uart_init(void)
+static void uart_probe_safe(void)
 {
-    /* The firmware normally leaves UART-A running; we only need the data port
-     * and probe LSR to decide whether it is usable. */
+    volatile u32 *rst = (volatile u32 *)(uintptr_t)(TEGRA_CAR_BASE + CAR_RST_DEVICES_L);
+    volatile u32 *clk = (volatile u32 *)(uintptr_t)(TEGRA_CAR_BASE + CAR_CLK_OUT_ENB_L);
     volatile u32 *lsr = (volatile u32 *)(uintptr_t)(TEGRA_UART_A + UART_LSR);
-    /* read LSR twice: an unclocked block returns 0 */
+    u32 bit6 = 1u << 6;
+
+    /* Never touch 0x70006000 if UART-A is held in reset or unclocked (APB
+     * access to an unclocked Tegra peripheral can hang the bus). */
+    if ((*rst & bit6) != 0 || (*clk & bit6) == 0) {
+        g_uart_ready = 0;
+        return;
+    }
     if (lsr[0] == 0 && lsr[0] == 0) {
         g_uart_ready = 0;
         return;
@@ -57,7 +67,7 @@ static void uart_putc(char c)
     }
     thr = (volatile u32 *)(uintptr_t)(TEGRA_UART_A + UART_THR);
     lsr = (volatile u32 *)(uintptr_t)(TEGRA_UART_A + UART_LSR);
-    while (!(lsr[0] & UART_LSR_THRE) && spin--) {
+    while (!(lsr[0] & UART_LSR_THRE) && spin-- > 0) {
     }
     thr[0] = (u32)(unsigned char)c;
 }
@@ -85,7 +95,7 @@ static void con_write_utf8(const char *s)
     while (*p) {
         unsigned char c = (unsigned char)*p++;
         uint16_t out = c;
-        if (c >= 0xC0) { /* minimal UTF-8 -> UCS-2 (BMP only) */
+        if (c >= 0xC0) {
             if (c >= 0xE0 && p[0] && p[1]) {
                 out = (uint16_t)(((c & 0x0F) << 12) | ((p[0] & 0x3F) << 6) |
                                  (p[1] & 0x3F));
@@ -125,8 +135,18 @@ static void log_printf(const char *fmt, ...)
 static void delay_ms(unsigned ms)
 {
     if (g_bs && g_bs->stall) {
-        g_bs->stall(ms * 1000);
+        g_bs->stall((size_t)ms * 1000u);
     }
+}
+
+static int poll_key(efi_input_key *k)
+{
+    efi_status st;
+    if (!g_con_in || !g_con_in->read_key_stroke) {
+        return 0;
+    }
+    st = g_con_in->read_key_stroke(g_con_in, k);
+    return st == EFI_SUCCESS;
 }
 
 /* ------------------------------------------------------------------- files --- */
@@ -142,17 +162,19 @@ static int fs_mount(void)
 
     st = g_bs->handle_protocol(g_image_handle, &li_guid, (void **)&li);
     if (EFI_ERROR(st) || !li) {
-        log_printf("loader: no LoadedImage protocol (0x%llx)\n", st);
+        log_printf("loader: no LoadedImage protocol (0x%lx)\n", (unsigned long)st);
         return -1;
     }
     st = g_bs->handle_protocol(li->device_handle, &fs_guid, (void **)&fs);
     if (EFI_ERROR(st) || !fs) {
-        log_printf("loader: no SimpleFileSystem on the boot device (0x%llx)\n", st);
+        log_printf("loader: no SimpleFileSystem on boot device (0x%lx)\n",
+                   (unsigned long)st);
         return -1;
     }
     st = fs->open_volume(fs, &fs_root);
     if (EFI_ERROR(st) || !fs_root) {
-        log_printf("loader: cannot open the EFI system partition (0x%llx)\n", st);
+        log_printf("loader: cannot open EFI system partition (0x%lx)\n",
+                   (unsigned long)st);
         return -1;
     }
     return 0;
@@ -163,13 +185,13 @@ static efi_status fs_open(const uint16_t *path, efi_file **out)
     return fs_root->open(fs_root, out, path, EFI_OPEN_MODE_READ, 0);
 }
 
-/* Reads a whole file into pool memory.  Returns NULL on error. */
+/* Reads a whole file into pool memory (+1 NUL terminator). Returns NULL on error. */
 static void *fs_read_all(const uint16_t *path, size_t *out_len)
 {
     static efi_guid info_guid = EFI_FILE_INFO_GUID;
     efi_file *f = 0;
     efi_file_info *info = 0;
-    size_t info_size = 0;
+    size_t info_size = 0, file_len = 0, read_len = 0;
     void *buf = 0;
     efi_status st;
 
@@ -192,20 +214,21 @@ static void *fs_read_all(const uint16_t *path, size_t *out_len)
         f->close(f);
         return 0;
     }
-    info_size = (size_t)info->file_size;
-    if (!info_size || g_bs->allocate_pool(EFI_LOADER_DATA, info_size, &buf) != EFI_SUCCESS) {
-        g_bs->free_pool(info);
+    file_len = (size_t)info->file_size;
+    g_bs->free_pool(info);
+    if (!file_len || g_bs->allocate_pool(EFI_LOADER_DATA, file_len + 1u, &buf) != EFI_SUCCESS) {
         f->close(f);
         return 0;
     }
-    st = f->read(f, &info_size, buf);
-    g_bs->free_pool(info);
+    read_len = file_len;
+    st = f->read(f, &read_len, buf);
     f->close(f);
     if (EFI_ERROR(st)) {
         g_bs->free_pool(buf);
         return 0;
     }
-    *out_len = info_size;
+    ((char *)buf)[read_len] = 0;
+    *out_len = read_len;
     return buf;
 }
 
@@ -226,37 +249,59 @@ static int gop_setup(void)
     efi_graphics_output *gop = 0;
     efi_status st;
     uint32_t i, best = 0xFFFFFFFFu;
+    uint64_t best_pixels = 0;
 
     st = g_bs->locate_protocol(&gop_guid, 0, (void **)&gop);
     if (EFI_ERROR(st) || !gop || !gop->mode) {
-        log_printf("loader: no GOP, running headless on the UART\n");
+        log_printf("loader: no GOP, running headless\n");
         return -1;
     }
-    /* Prefer the panel's native 1366x768 mode; otherwise keep the current one. */
+
+    /* Prefer 1920x1080 (Surface 2) or 1366x768 (Surface RT), otherwise largest
+     * linear pixel mode offered by firmware. Skip BLT-only mode (format 3). */
     for (i = 0; i < gop->mode->max_mode; i++) {
         efi_gop_mode_info *mi = 0;
         size_t sz = 0;
+        uint64_t px;
         if (EFI_ERROR(gop->query_mode(gop, i, &sz, &mi)) || !mi) {
             continue;
         }
-        if (mi->horizontal_resolution == 1366 && mi->vertical_resolution == 768) {
+        if (mi->pixel_format >= 2u) {
+            continue;
+        }
+        if (mi->horizontal_resolution == 1920 && mi->vertical_resolution == 1080) {
             best = i;
             break;
+        }
+        px = (uint64_t)mi->horizontal_resolution * mi->vertical_resolution;
+        if (mi->horizontal_resolution == 1366 && mi->vertical_resolution == 768) {
+            best = i;
+            best_pixels = px;
+        } else if (px > best_pixels) {
+            best = i;
+            best_pixels = px;
         }
     }
     if (best != 0xFFFFFFFFu && best != gop->mode->mode) {
         if (EFI_ERROR(gop->set_mode(gop, best))) {
-            log_printf("loader: could not switch to 1366x768, staying at mode %u\n",
+            log_printf("loader: could not switch GOP mode, staying at %u\n",
                        (unsigned)gop->mode->mode);
         }
+    }
+    if (!gop->mode->info || !gop->mode->frame_buffer_base ||
+        gop->mode->info->pixel_format == 3u) {
+        log_printf("loader: GOP has no linear framebuffer\n");
+        return -1;
     }
     g_fb.phys = gop->mode->frame_buffer_base;
     g_fb.width = gop->mode->info->horizontal_resolution;
     g_fb.height = gop->mode->info->vertical_resolution;
-    g_fb.stride = gop->mode->info->pixels_per_scan_line;
+    g_fb.stride = gop->mode->info->pixels_per_scan_line
+                      ? gop->mode->info->pixels_per_scan_line
+                      : g_fb.width;
     g_fb.bpp = 32;
-    g_fb.format = (gop->mode->info->pixel_format == 1) ? SRT_FB_BGRX
-                  : (gop->mode->info->pixel_format == 0) ? SRT_FB_RGBX
+    g_fb.format = (gop->mode->info->pixel_format == 1u) ? SRT_FB_BGRX
+                  : (gop->mode->info->pixel_format == 0u) ? SRT_FB_RGBX
                   : SRT_FB_UNKNOWN;
     log_printf("loader: framebuffer %ux%u stride %u @ 0x%llx (%s)\n",
                (unsigned)g_fb.width, (unsigned)g_fb.height, (unsigned)g_fb.stride,
@@ -267,19 +312,23 @@ static int gop_setup(void)
 
 /* ------------------------------------------------------------------ config --- */
 struct boot_cfg {
-    char kernel[64];       /* file name below \\SRTOS        */
+    char kernel[64];
+    char platform[32];
     char cmdline[SRT_CMDLINE_MAX];
-    uint64_t kernel_base;  /* preferred physical load address  */
+    uint64_t kernel_base;
     unsigned timeout_ms;
+    int safe_mode;
 };
 
 static void cfg_defaults(struct boot_cfg *c)
 {
     memset(c, 0, sizeof(*c));
     strlcpy(c->kernel, "KERNEL.ELF", sizeof(c->kernel));
+    strlcpy(c->platform, "tegra114", sizeof(c->platform));
     strlcpy(c->cmdline, "console=fb,uart loglevel=info", sizeof(c->cmdline));
     c->kernel_base = DEFAULT_KERNEL_BASE;
     c->timeout_ms = 0;
+    c->safe_mode = 0;
 }
 
 static void cfg_parse(struct boot_cfg *c, const char *text)
@@ -318,6 +367,10 @@ static void cfg_parse(struct boot_cfg *c, const char *text)
                 char *k = s;
                 char *v = eq + 1;
                 char *end = v + strlen(v);
+                char *kend = k + strlen(k);
+                while (kend > k && (kend[-1] == ' ' || kend[-1] == '\t')) {
+                    *--kend = 0;
+                }
                 while (end > v && (end[-1] == ' ' || end[-1] == '\t')) {
                     *--end = 0;
                 }
@@ -326,12 +379,16 @@ static void cfg_parse(struct boot_cfg *c, const char *text)
                 }
                 if (!strcasecmp(k, "kernel")) {
                     strlcpy(c->kernel, v, sizeof(c->kernel));
+                } else if (!strcasecmp(k, "platform")) {
+                    strlcpy(c->platform, v, sizeof(c->platform));
                 } else if (!strcasecmp(k, "cmdline")) {
                     strlcpy(c->cmdline, v, sizeof(c->cmdline));
                 } else if (!strcasecmp(k, "kernel_base")) {
                     c->kernel_base = strtoul(v, 0, 0);
                 } else if (!strcasecmp(k, "timeout")) {
                     c->timeout_ms = (unsigned)strtoul(v, 0, 10) * 1000u;
+                } else if (!strcasecmp(k, "safemode")) {
+                    c->safe_mode = (int)strtoul(v, 0, 10);
                 }
             }
         }
@@ -347,16 +404,18 @@ static int efi_alloc_pages(uintptr_t want, uintptr_t size, uintptr_t *got, void 
     (void)ctx;
 
     if (want) {
-        st = g_bs->allocate_pages(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA, pages, &addr);
+        st = g_bs->allocate_pages(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA,
+                                  (size_t)pages, &addr);
         if (!EFI_ERROR(st)) {
             *got = (uintptr_t)addr;
             return 0;
         }
-        log_printf("loader: 0x%llx is busy (0x%llx), letting the firmware choose\n",
-                   (unsigned long long)want, st);
+        log_printf("loader: 0x%llx busy (0x%lx), allocating anywhere\n",
+                   (unsigned long long)want, (unsigned long)st);
     }
     addr = 0;
-    st = g_bs->allocate_pages(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, &addr);
+    st = g_bs->allocate_pages(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA,
+                              (size_t)pages, &addr);
     if (EFI_ERROR(st)) {
         return -1;
     }
@@ -367,20 +426,20 @@ static int efi_alloc_pages(uintptr_t want, uintptr_t size, uintptr_t *got, void 
 /* ------------------------------------------------------------- memory map ---- */
 static int memmap_fill(struct srt_bootinfo *bi)
 {
-    size_t size = 0, keysize = 0, descsize = 0;
-    uint32_t key = 0, i;
+    size_t size = 0, map_key = 0, descsize = 0;
+    uint32_t descver = 0, i;
     efi_memory_descriptor *map = 0;
     efi_status st;
 
-    st = g_bs->get_memory_map(&size, 0, &keysize, &descsize, &key);
-    if (st != EFI_BUFFER_TOO_SMALL) {
+    st = g_bs->get_memory_map(&size, 0, &map_key, &descsize, &descver);
+    if (st != EFI_BUFFER_TOO_SMALL || !descsize) {
         return -1;
     }
-    size += 2 * descsize;
+    size += 4u * descsize;
     if (g_bs->allocate_pool(EFI_LOADER_DATA, size, (void **)&map) != EFI_SUCCESS) {
         return -1;
     }
-    st = g_bs->get_memory_map(&size, map, &keysize, &descsize, &key);
+    st = g_bs->get_memory_map(&size, map, &map_key, &descsize, &descver);
     if (EFI_ERROR(st)) {
         g_bs->free_pool(map);
         return -1;
@@ -441,61 +500,63 @@ static void memmap_add_reserved(struct srt_bootinfo *bi, uint64_t base, uint64_t
     bi->mem_region_count++;
 }
 
-
 /* ---------------------------------------------------------- chainloading --- */
 /*
- * A UEFI device path for a file on the volume we were loaded from, built by
- * copying our own FilePath and appending a MEDIA/FILEPATH node.  Used to hand
- * control to another boot manager (see the dual boot note in BOOT.CFG).
+ * Build a UEFI device path for `file` on our boot volume: take the volume's
+ * DevicePath protocol from li->device_handle, copy up to (not including) the
+ * 0x7F end node, append a MEDIA_FILEPATH_DP node and an End-Entire node.
  */
 static void *device_path_for(const uint16_t *file)
 {
     static efi_guid li_guid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+    static efi_guid dp_guid = EFI_DEVICE_PATH_PROTOCOL_GUID;
     efi_loaded_image *li = 0;
-    uint8_t *src;
-    size_t src_len, name_len, total, node_len, off;
-    uint8_t *out;
+    uint8_t *src = 0;
+    size_t src_len = 0, name_len = 0, node_len, total, off;
+    uint8_t *out = 0;
     static const uint8_t end_node[4] = { 0x7F, 0xFF, 0x04, 0x00 };
 
     if (EFI_ERROR(g_bs->handle_protocol(g_image_handle, &li_guid, (void **)&li)) ||
-        !li || !li->file_path) {
+        !li || !li->device_handle) {
         return 0;
     }
-    src = (uint8_t *)li->file_path;
-    /* walk to the end node of our own path */
-    src_len = 0;
+    if (EFI_ERROR(g_bs->handle_protocol(li->device_handle, &dp_guid, (void **)&src)) ||
+        !src) {
+        return 0;
+    }
     for (;;) {
+        uint8_t typ = src[src_len + 0];
         uint8_t sub = src[src_len + 1];
         uint16_t len = (uint16_t)(src[src_len + 2] | (src[src_len + 3] << 8));
-        src_len += len;
-        if (sub == 0x7F || len < 4 || src_len > 4096) {
-            break;
+        if (typ == 0x7F && sub == 0xFF) {
+            break; /* stop before End-Entire node */
         }
+        if (len < 4 || src_len + len > 4096) {
+            return 0;
+        }
+        src_len += len;
     }
-    name_len = 0;
     while (file[name_len]) {
         name_len++;
     }
-    node_len = 4 + (name_len + 1) * 2;
+    node_len = 4u + (name_len + 1u) * 2u;
     total = src_len + node_len + sizeof(end_node);
-    out = (uint8_t *)0;
     if (g_bs->allocate_pool(EFI_LOADER_DATA, total, (void **)&out) != EFI_SUCCESS) {
         return 0;
     }
     memset(out, 0, total);
     memcpy(out, src, src_len);
     off = src_len;
-    out[off + 0] = 0x04;              /* MEDIA_DEVICE_PATH   */
-    out[off + 1] = 0x04;              /* MEDIA_FILEPATH_DP   */
-    out[off + 2] = (uint8_t)(node_len & 0xFF);
+    out[off + 0] = 0x04; /* MEDIA_DEVICE_PATH */
+    out[off + 1] = 0x04; /* MEDIA_FILEPATH_DP */
+    out[off + 2] = (uint8_t)(node_len & 0xFFu);
     out[off + 3] = (uint8_t)(node_len >> 8);
-    memcpy(out + off + 4, file, (name_len + 1) * 2);
+    memcpy(out + off + 4, file, (name_len + 1u) * 2u);
     off += node_len;
     memcpy(out + off, end_node, sizeof(end_node));
     return out;
 }
 
-/* Returns 0 if the other boot manager was started (it never returns). */
 static int chainload(const uint16_t *path)
 {
     void *dp = device_path_for(path);
@@ -509,16 +570,16 @@ static int chainload(const uint16_t *path)
     }
     st = g_bs->load_image(0, g_image_handle, dp, 0, 0, &handle);
     if (EFI_ERROR(st) || !handle) {
-        log_printf("loader: cannot load the other boot manager (0x%llx)\n", st);
+        log_printf("loader: cannot load Windows boot manager (0x%lx)\n",
+                   (unsigned long)st);
         return -1;
     }
-    log_printf("loader: handing over to it\n");
+    log_printf("loader: starting Windows boot manager...\n");
     st = g_bs->start_image(handle, &exit_size, &exit_data);
-    log_printf("loader: it returned (0x%llx)\n", st);
+    log_printf("loader: boot manager returned (0x%lx)\n", (unsigned long)st);
     return -1;
 }
 
-/* Read the 16 byte selector file; 1 = Windows boot manager requested. */
 static int want_windows(void)
 {
     uint16_t path[64];
@@ -537,6 +598,70 @@ static int want_windows(void)
     return result;
 }
 
+/* ------------------------------------------------------- cache flush & jump --- */
+static void flush_range_for_kernel(uintptr_t start, uintptr_t len)
+{
+    uintptr_t p = start & ~(uintptr_t)31u;
+    uintptr_t end = start + len;
+    for (; p < end; p += 32u) {
+        __asm__ __volatile__("mcr p15, 0, %0, c7, c10, 1" : : "r"(p)); /* DCCMVAC */
+    }
+    __asm__ __volatile__("dsb");
+    __asm__ __volatile__("mcr p15, 0, %0, c7, c5, 0" : : "r"(0)); /* ICIALLU */
+    __asm__ __volatile__("dsb");
+    __asm__ __volatile__("isb");
+}
+
+static int interactive_menu(struct boot_cfg *cfg, int default_win)
+{
+    efi_input_key k;
+    unsigned wait_ms = cfg->timeout_ms ? cfg->timeout_ms : 1500u;
+    unsigned elapsed = 0;
+    int pressed = 0;
+
+    while (elapsed < wait_ms) {
+        if (poll_key(&k)) {
+            pressed = 1;
+            break;
+        }
+        delay_ms(50);
+        elapsed += 50;
+    }
+    if (!pressed && !cfg->timeout_ms) {
+        return default_win ? 3 : (cfg->safe_mode ? 2 : 1);
+    }
+    if (!pressed) {
+        return default_win ? 3 : (cfg->safe_mode ? 2 : 1);
+    }
+
+    log_printf("\nBoot Menu:\n");
+    log_printf("  [1] SurfaceRT_OS (Normal)\n");
+    log_printf("  [2] SurfaceRT_OS (Safe Mode - read-only eMMC, verbose log)\n");
+    log_printf("  [3] Windows RT (chainload bootmgfw)\n");
+    log_printf("Select 1, 2, or 3 (or Enter for default): ");
+    for (;;) {
+        if (k.unicode_char == '1') {
+            log_printf("1\n");
+            return 1;
+        }
+        if (k.unicode_char == '2') {
+            log_printf("2\n");
+            return 2;
+        }
+        if (k.unicode_char == '3') {
+            log_printf("3\n");
+            return 3;
+        }
+        if (k.unicode_char == '\r' || k.unicode_char == '\n') {
+            log_printf("\n");
+            return default_win ? 3 : 1;
+        }
+        while (!poll_key(&k)) {
+            delay_ms(25);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------- main ---- */
 typedef void (*kernel_entry_fn)(struct srt_bootinfo *bi, uint32_t magic);
 
@@ -549,32 +674,37 @@ static void load_and_jump(void)
     size_t cfg_len = 0, kernel_len = 0, used;
     uint16_t path[80];
     uint64_t bi_phys = 0;
-    int rc;
+    int rc, choice, default_win;
+
+    /* Pre-allocated scratch buffer for ExitBootServices retry loop (never call
+     * allocate_pool between GetMemoryMap and ExitBootServices!). */
+    void *ebs_map = 0;
+    size_t ebs_cap = 0;
 
     cfg_defaults(&cfg);
 
-    /* --- BOOT.CFG ------------------------------------------------------- */
     utf8_to_ucs2("\\SRTOS\\BOOT.CFG", path, 80);
     cfg_data = fs_read_all(path, &cfg_len);
     if (cfg_data) {
         cfg_parse(&cfg, (const char *)cfg_data);
-        log_printf("loader: boot.cfg loaded (%u bytes)\n", (unsigned)cfg_len);
+        log_printf("loader: BOOT.CFG loaded (%u bytes, platform=%s)\n",
+                   (unsigned)cfg_len, cfg.platform);
         g_bs->free_pool(cfg_data);
     } else {
-        log_printf("loader: no \\SRTOS\\BOOT.CFG, using defaults\n");
+        log_printf("loader: no \\SRTOS\\BOOT.CFG, using defaults (%s)\n",
+                   cfg.platform);
     }
 
-    if (cfg.timeout_ms) {
-        delay_ms(cfg.timeout_ms);
+    default_win = want_windows();
+    choice = interactive_menu(&cfg, default_win);
+    if (choice == 2) {
+        cfg.safe_mode = 1;
     }
 
-    /* Dual boot: \SRTOS\DEFAULT selects who boots.  "srtos" (or no file)
-     * boots the kernel below; "windows" chainloads the original Windows boot
-     * manager that install-esp.ps1 preserved as bootmgfw-windows.efi. */
-    if (want_windows()) {
+    if (choice == 3) {
         uint16_t win_path[80];
         utf8_to_ucs2("\\EFI\\Microsoft\\Boot\\bootmgfw-windows.efi", win_path, 80);
-        log_printf("loader: DEFAULT=windows, chainloading the Windows boot manager\n");
+        log_printf("loader: chainloading Windows boot manager\n");
         if (chainload(win_path) != 0) {
             utf8_to_ucs2("\\EFI\\Microsoft\\Boot\\bootmgfw.efi", win_path, 80);
             if (chainload(win_path) != 0) {
@@ -583,7 +713,6 @@ static void load_and_jump(void)
         }
     }
 
-    /* --- kernel image --------------------------------------------------- */
     {
         char uname[96];
         snprintf(uname, sizeof(uname), "\\SRTOS\\%s", cfg.kernel);
@@ -599,16 +728,15 @@ static void load_and_jump(void)
     memset(&img, 0, sizeof(img));
     rc = elf_load_image(kernel_data, kernel_len, (uintptr_t)cfg.kernel_base,
                         efi_alloc_pages, 0, &img);
+    g_bs->free_pool(kernel_data);
     if (rc != ELF_OK) {
         log_printf("loader: ELF load failed (%d)\n", rc);
         return;
     }
-    log_printf("loader: kernel placed at 0x%lx (link 0x%lx) entry 0x%lx, "
-               "%u relocations\n", (unsigned long)img.load_base,
-               (unsigned long)img.link_base, (unsigned long)img.entry,
-               (unsigned)img.relocations);
+    log_printf("loader: kernel @ 0x%lx (link 0x%lx) entry 0x%lx (%u relocs)\n",
+               (unsigned long)img.load_base, (unsigned long)img.link_base,
+               (unsigned long)img.entry, (unsigned)img.relocations);
 
-    /* --- bootinfo ------------------------------------------------------- */
     if (EFI_ERROR(g_bs->allocate_pages(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA,
                                        EFI_SIZE_TO_PAGES(sizeof(*bi)), &bi_phys))) {
         log_printf("loader: cannot allocate bootinfo\n");
@@ -623,14 +751,25 @@ static void load_and_jump(void)
     if (g_fb.phys) {
         bi->loader_flags |= SRT_BOOT_FLAG_FB_VALID;
     }
+    if (cfg.safe_mode) {
+        bi->loader_flags |= SRT_BOOT_FLAG_SAFE_MODE;
+    }
     bi->kernel_phys_base = img.load_base;
     bi->kernel_size = img.span;
     bi->kernel_link_base = img.link_base;
-    bi->cpu_clock_hz = 1300000000ull; /* Tegra 3 T30: 4x 1.3 GHz          */
-    bi->uart_clock_hz = 2600000ull;   /* UART-A source clock on Surface RT */
-    bi->plt_clock_hz = 408000000ull;  /* peripheral (APB) clock           */
+    if (!strcasecmp(cfg.platform, "tegra30")) {
+        bi->cpu_clock_hz = 1300000000ull; /* Tegra 3 T30: 4x 1.3 GHz */
+    } else {
+        bi->cpu_clock_hz = 1800000000ull; /* Tegra 4 T114: 4x 1.8 GHz */
+    }
+    bi->uart_clock_hz = 0; /* Preserve firmware UART baud unless overridden */
+    bi->plt_clock_hz = 408000000ull;
     bi->fb = g_fb;
-    strlcpy(bi->cmdline, cfg.cmdline, sizeof(bi->cmdline));
+    if (cfg.safe_mode) {
+        snprintf(bi->cmdline, sizeof(bi->cmdline), "%s safemode=1", cfg.cmdline);
+    } else {
+        strlcpy(bi->cmdline, cfg.cmdline, sizeof(bi->cmdline));
+    }
     strlcpy(bi->loader_version, LOADER_VERSION, sizeof(bi->loader_version));
 
     if (memmap_fill(bi) != 0) {
@@ -649,55 +788,67 @@ static void load_and_jump(void)
             }
         }
         bi->ram_base = (ram_base == ~0ull) ? 0x80000000ull : ram_base;
-        bi->ram_size = (ram_end > ram_base) ? ram_end - ram_base : 0;
+        bi->ram_size = (ram_end > bi->ram_base) ? ram_end - bi->ram_base : 0;
     }
     memmap_add_reserved(bi, bi->kernel_phys_base, bi->kernel_size, SRT_MEM_RESERVED);
     memmap_add_reserved(bi, bi_phys, EFI_PAGE_SIZE, SRT_MEM_RESERVED);
     if (g_fb.phys) {
         memmap_add_reserved(bi, g_fb.phys,
-                            (uint64_t)g_fb.stride * g_fb.height * 4,
+                            (uint64_t)g_fb.stride * g_fb.height * 4ull,
                             SRT_MEM_FRAMEBUFFER);
     }
-    log_printf("loader: %u memory regions, usable RAM 0x%llx-0x%llx\n",
+    log_printf("loader: %u memory regions, RAM 0x%llx-0x%llx%s\n",
                (unsigned)bi->mem_region_count, (unsigned long long)bi->ram_base,
-               (unsigned long long)(bi->ram_base + bi->ram_size));
+               (unsigned long long)(bi->ram_base + bi->ram_size),
+               cfg.safe_mode ? " [SAFE MODE]" : "");
 
-    g_bs->free_pool(kernel_data);
-
-    /* --- hand over ------------------------------------------------------ */
-    log_printf("loader: exiting boot services\n");
-    for (used = 0; used < 4; used++) {
-        efi_status st;
-        size_t size = 0, keysize = 0, descsize = 0;
-        uint32_t key = 0;
-        void *map = 0;
-
-        st = g_bs->get_memory_map(&size, 0, &keysize, &descsize, &key);
-        if (st != EFI_BUFFER_TOO_SMALL) {
-            log_printf("loader: get_memory_map failed (0x%llx)\n", st);
-            return;
-        }
-        size += 2 * descsize;
-        if (g_bs->allocate_pool(EFI_LOADER_DATA, size, &map) != EFI_SUCCESS) {
-            log_printf("loader: out of memory while leaving boot services\n");
-            return;
-        }
-        if (!EFI_ERROR(g_bs->get_memory_map(&size, map, &keysize, &descsize, &key))) {
-            st = g_bs->exit_boot_services(g_image_handle, (size_t)key);
-            if (!EFI_ERROR(st)) {
-                g_bs = 0;
-                g_con = 0;
-                break;
-            }
-        }
-        g_bs->free_pool(map);
-    }
-    if (g_bs) {
-        log_printf("loader: ExitBootServices never succeeded, aborting\n");
+    /* Pre-allocate a generous memory-map buffer once before ExitBootServices. */
+    ebs_cap = 32768u;
+    if (g_bs->allocate_pool(EFI_LOADER_DATA, ebs_cap, &ebs_map) != EFI_SUCCESS) {
+        log_printf("loader: out of memory before ExitBootServices\n");
         return;
     }
 
-    uart_write("loader: jumping to the SurfaceRT_OS kernel\n");
+    log_printf("loader: exiting boot services\n");
+    for (used = 0; used < 6; used++) {
+        efi_status st;
+        size_t size = ebs_cap, map_key = 0, descsize = 0;
+        uint32_t descver = 0;
+
+        st = g_bs->get_memory_map(&size, (efi_memory_descriptor *)ebs_map,
+                                  &map_key, &descsize, &descver);
+        if (st == EFI_BUFFER_TOO_SMALL) {
+            g_bs->free_pool(ebs_map);
+            ebs_cap = size + 8u * (descsize ? descsize : 48u);
+            if (g_bs->allocate_pool(EFI_LOADER_DATA, ebs_cap, &ebs_map) != EFI_SUCCESS) {
+                log_printf("loader: out of memory growing memmap\n");
+                return;
+            }
+            size = ebs_cap;
+            st = g_bs->get_memory_map(&size, (efi_memory_descriptor *)ebs_map,
+                                      &map_key, &descsize, &descver);
+        }
+        if (EFI_ERROR(st)) {
+            log_printf("loader: get_memory_map failed (0x%lx)\n", (unsigned long)st);
+            return;
+        }
+        st = g_bs->exit_boot_services(g_image_handle, map_key);
+        if (!EFI_ERROR(st)) {
+            g_bs = 0;
+            g_con = 0;
+            g_con_in = 0;
+            break;
+        }
+    }
+    if (g_bs) {
+        log_printf("loader: ExitBootServices failed, aborting\n");
+        return;
+    }
+
+    uart_probe_safe();
+    uart_write("loader: ExitBootServices ok, flushing caches & jumping\n");
+    flush_range_for_kernel((uintptr_t)bi, sizeof(*bi));
+    flush_range_for_kernel(img.load_base, img.span);
     ((kernel_entry_fn)img.entry)(bi, SRT_BOOT_MAGIC);
     for (;;) {
     }
@@ -708,15 +859,14 @@ efi_status efi_main(efi_handle image_handle, efi_system_table *st)
     g_st = st;
     g_bs = st->boot_services;
     g_con = st->con_out;
+    g_con_in = st->con_in;
     g_image_handle = image_handle;
 
-    /* keep the firmware watchdog from rebooting us during a long boot */
     g_bs->set_watchdog_timer(0, 0, 0, 0);
-    uart_init();
 
     log_printf("\n");
-    log_printf("SurfaceRT_OS loader 1.0 (" __DATE__ " " __TIME__ ")\n");
-    log_printf("target: Microsoft Surface RT / NVIDIA Tegra 3 (T30), ARMv7-A\n");
+    log_printf("SurfaceRT_OS loader 1.1 (" __DATE__ " " __TIME__ ")\n");
+    log_printf("target: Microsoft Surface 2 (Tegra 4) / Surface RT (Tegra 3)\n");
     log_printf("\n");
 
     if (fs_mount() != 0) {
@@ -725,7 +875,7 @@ efi_status efi_main(efi_handle image_handle, efi_system_table *st)
     gop_setup();
     load_and_jump();
 
-    log_printf("loader: stopping.  press the power button to reset.\n");
-    delay_ms(3000);
+    log_printf("loader: stopping. press the power button to reset.\n");
+    delay_ms(4000);
     return EFI_SUCCESS;
 }

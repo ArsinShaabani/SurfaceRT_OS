@@ -11,6 +11,7 @@
 #include <srtos/string.h>
 #include <srtos/fs.h>
 #include <srtos/fb.h>
+#include <srtos/arch.h>
 
 #define SVC_MAX 12
 #define MODULE_LOAD_BASE 0x90000000u
@@ -304,7 +305,8 @@ int svc_load_module(const char *path)
     }
     eh = (const elf_ehdr *)file;
     if (memcmp(eh->ident, "\x7f" "ELF", 4) || eh->machine != EM_ARM ||
-        eh->type != ET_EXEC || eh->phentsize != sizeof(elf_phdr)) {
+        (eh->type != ET_EXEC && eh->type != 3 /* ET_DYN */) ||
+        eh->phentsize != sizeof(elf_phdr)) {
         pr_err("svc: %s is not an ARM ELF image\n", path);
         kfree(file);
         return -1;
@@ -368,7 +370,7 @@ int svc_load_module(const char *path)
         for (i = 0; i < eh->shnum; i++) {
             const elf_rel *rels;
             u32 n, j;
-            if (sh[i].type != SHT_REL || !sh[i].size || bias == span_start) {
+            if (sh[i].type != SHT_REL || !sh[i].size || bias == 0) {
                 continue;
             }
             rels = (const elf_rel *)(file + sh[i].offset);
@@ -411,6 +413,8 @@ int svc_load_module(const char *path)
     m->image = image;
     m->image_size = pages * PAGE_SIZE;
     m->entry = image + entry_off - span_start;
+    dcache_clean_range((uptr)image, (uptr)image + pages * PAGE_SIZE);
+    icache_invalidate_range((uptr)image, (uptr)image + pages * PAGE_SIZE);
 
     {
         typedef int (*mod_init_fn)(const struct srt_host_api *api, u32 abi);

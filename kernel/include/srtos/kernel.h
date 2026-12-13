@@ -7,7 +7,7 @@
 #include <srtos/bootinfo.h>
 
 #define SRTOS_NAME "SurfaceRT_OS"
-#define SRTOS_VERSION "1.0.0"
+#define SRTOS_VERSION "1.1.0"
 #define SRTOS_CODENAME "Tegra Sink"
 
 enum log_level {
@@ -26,6 +26,7 @@ int printk(const char *fmt, ...) __printf(1, 2);
 void vprintk(const char *fmt, va_list ap);
 void log_set_level(int level);
 int log_get_level(void);
+void dmesg_dump(void);
 #define pr_err(fmt, ...) printk("<3>" fmt, ##__VA_ARGS__)
 #define pr_warn(fmt, ...) printk("<4>" fmt, ##__VA_ARGS__)
 #define pr_info(fmt, ...) printk("<6>" fmt, ##__VA_ARGS__)

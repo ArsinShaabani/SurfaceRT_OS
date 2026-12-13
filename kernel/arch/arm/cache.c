@@ -2,35 +2,74 @@
 #include <srtos/arch.h>
 #include <srtos/kernel.h>
 #include <srtos/string.h>
+
+void arm_ccsidr_decode(u32 ccsidr, u32 *line_shift, u32 *ways, u32 *sets,
+                       u32 *way_shift)
+{
+    u32 w = ((ccsidr >> 3) & 0x3FFu) + 1u;
+    u32 s = ((ccsidr >> 13) & 0x7FFFu) + 1u;
+    *line_shift = (ccsidr & 7u) + 4u;
+    *ways = w;
+    *sets = s;
+    *way_shift = (w > 1u) ? (u32)__builtin_clz(w - 1u) : 0u;
+}
+
+#ifndef SRTOS_HOST
 #include <srtos/soc.h>
 
-#define L1_LINE 32u
-
-void cache_invalidate_all(void)
+static u32 dcache_line_size(void)
 {
-    u32 clidr, ways, sets, level, way, set;
-    __asm__ __volatile__("mcr p15, 0, %0, c7, c5, 0" : : "r"(0)); /* ICIALLU */
-    __asm__ __volatile__("mcr p15, 0, %0, c7, c5, 6" : : "r"(0)); /* BPIALL  */
+    u32 ctr;
+    __asm__ __volatile__("mrc p15, 0, %0, c0, c0, 1" : "=r"(ctr));
+    return 4u << ((ctr >> 16) & 0xFu);
+}
+
+static u32 icache_line_size(void)
+{
+    u32 ctr;
+    __asm__ __volatile__("mrc p15, 0, %0, c0, c0, 1" : "=r"(ctr));
+    return 4u << (ctr & 0xFu);
+}
+
+static void dcache_setway_op(int clean, int invalidate)
+{
+    u32 clidr, loc, level;
 
     __asm__ __volatile__("mrc p15, 1, %0, c0, c0, 1" : "=r"(clidr));
-    for (level = 0; level < 7; level++) {
-        if (((clidr >> (level * 3)) & 7u) < 2u) {
+    loc = (clidr >> 24) & 7u;
+    for (level = 0; level < loc; level++) {
+        u32 ctype = (clidr >> (level * 3u)) & 7u;
+        u32 ccsidr, line_shift, ways, sets, way_shift, way, set;
+        if (ctype < 2u) {
             continue;
         }
         __asm__ __volatile__("mcr p15, 2, %0, c0, c0, 0" : : "r"(level << 1));
         __asm__ __volatile__("isb");
-        __asm__ __volatile__("mrc p15, 1, %0, c0, c0, 0" : "=r"(ways));
-        sets = 256u * (((ways >> 13) & 7u) + 1u);
-        ways = ((ways >> 3) & 0x3FFu) + 1u;
+        __asm__ __volatile__("mrc p15, 1, %0, c0, c0, 0" : "=r"(ccsidr));
+        arm_ccsidr_decode(ccsidr, &line_shift, &ways, &sets, &way_shift);
         for (way = 0; way < ways; way++) {
             for (set = 0; set < sets; set++) {
-                u32 sw = (level << 1) | (set << 5) | (way << 30);
-                __asm__ __volatile__("mcr p15, 0, %0, c7, c6, 2" : : "r"(sw));
+                u32 sw = (level << 1) | (set << line_shift) | (way << way_shift);
+                if (clean && invalidate) {
+                    __asm__ __volatile__("mcr p15, 0, %0, c7, c14, 2" : : "r"(sw));
+                } else if (clean) {
+                    __asm__ __volatile__("mcr p15, 0, %0, c7, c10, 2" : : "r"(sw));
+                } else if (invalidate) {
+                    __asm__ __volatile__("mcr p15, 0, %0, c7, c6, 2" : : "r"(sw));
+                }
             }
         }
-        __asm__ __volatile__("mcr p15, 2, %0, c0, c0, 0" : : "r"(0));
-        __asm__ __volatile__("isb");
     }
+    __asm__ __volatile__("mcr p15, 2, %0, c0, c0, 0" : : "r"(0));
+    __asm__ __volatile__("dsb");
+    __asm__ __volatile__("isb");
+}
+
+void cache_invalidate_all(void)
+{
+    __asm__ __volatile__("mcr p15, 0, %0, c7, c5, 0" : : "r"(0)); /* ICIALLU */
+    __asm__ __volatile__("mcr p15, 0, %0, c7, c5, 6" : : "r"(0)); /* BPIALL  */
+    dcache_setway_op(0, 1);
     __asm__ __volatile__("mcr p15, 0, %0, c8, c7, 0" : : "r"(0)); /* TLBIALL */
     __asm__ __volatile__("dsb");
     __asm__ __volatile__("isb");
@@ -38,33 +77,19 @@ void cache_invalidate_all(void)
 
 void dcache_clean_all(void)
 {
-    u32 clidr, ccsidr, sets, ways, level, way, set;
-    __asm__ __volatile__("mrc p15, 1, %0, c0, c0, 1" : "=r"(clidr));
-    for (level = 0; level < 7; level++) {
-        if (((clidr >> (level * 3)) & 7u) < 2u) {
-            continue;
-        }
-        __asm__ __volatile__("mcr p15, 2, %0, c0, c0, 0" : : "r"(level << 1));
-        __asm__ __volatile__("isb");
-        __asm__ __volatile__("mrc p15, 1, %0, c0, c0, 0" : "=r"(ccsidr));
-        sets = 256u * (((ccsidr >> 13) & 7u) + 1u);
-        ways = ((ccsidr >> 3) & 0x3FFu) + 1u;
-        for (way = 0; way < ways; way++) {
-            for (set = 0; set < sets; set++) {
-                u32 sw = (level << 1) | (set << 5) | (way << 30);
-                __asm__ __volatile__("mcr p15, 0, %0, c7, c10, 2" : : "r"(sw));
-            }
-        }
-        __asm__ __volatile__("mcr p15, 2, %0, c0, c0, 0" : : "r"(0));
-        __asm__ __volatile__("isb");
-    }
-    __asm__ __volatile__("dsb");
+    dcache_setway_op(1, 0);
+}
+
+void dcache_clean_invalidate_all(void)
+{
+    dcache_setway_op(1, 1);
 }
 
 void dcache_invalidate_all(void)
 {
-    /* set/way invalidation is only safe before the caches are enabled */
-    cache_invalidate_all();
+    /* Set/way invalidate only safe before caches are enabled; after enabling,
+     * clean+invalidate avoids dropping dirty lines. */
+    dcache_setway_op(0, 1);
 }
 
 void icache_invalidate_all(void)
@@ -76,8 +101,9 @@ void icache_invalidate_all(void)
 
 void icache_invalidate_range(uptr start, uptr end)
 {
-    uptr p = start & ~(L1_LINE - 1);
-    for (; p < end; p += L1_LINE) {
+    u32 line = icache_line_size();
+    uptr p = start & ~((uptr)line - 1u);
+    for (; p < end; p += line) {
         __asm__ __volatile__("mcr p15, 0, %0, c7, c5, 1" : : "r"(p));
     }
     __asm__ __volatile__("dsb");
@@ -86,8 +112,9 @@ void icache_invalidate_range(uptr start, uptr end)
 
 void dcache_clean_range(uptr start, uptr end)
 {
-    uptr p = start & ~(L1_LINE - 1);
-    for (; p < end; p += L1_LINE) {
+    u32 line = dcache_line_size();
+    uptr p = start & ~((uptr)line - 1u);
+    for (; p < end; p += line) {
         __asm__ __volatile__("mcr p15, 0, %0, c7, c10, 1" : : "r"(p));
     }
     __asm__ __volatile__("dsb");
@@ -95,8 +122,9 @@ void dcache_clean_range(uptr start, uptr end)
 
 void dcache_invalidate_range(uptr start, uptr end)
 {
-    uptr p = start & ~(L1_LINE - 1);
-    for (; p < end; p += L1_LINE) {
+    u32 line = dcache_line_size();
+    uptr p = start & ~((uptr)line - 1u);
+    for (; p < end; p += line) {
         __asm__ __volatile__("mcr p15, 0, %0, c7, c6, 1" : : "r"(p));
     }
     __asm__ __volatile__("dsb");
@@ -104,8 +132,9 @@ void dcache_invalidate_range(uptr start, uptr end)
 
 void dcache_clean_invalidate_range(uptr start, uptr end)
 {
-    uptr p = start & ~(L1_LINE - 1);
-    for (; p < end; p += L1_LINE) {
+    u32 line = dcache_line_size();
+    uptr p = start & ~((uptr)line - 1u);
+    for (; p < end; p += line) {
         __asm__ __volatile__("mcr p15, 0, %0, c7, c14, 1" : : "r"(p));
     }
     __asm__ __volatile__("dsb");
@@ -140,9 +169,10 @@ void l2_cache_init(void)
     __asm__ __volatile__("dsb");
     pr_info("l2c: PL310 enabled (aux=0x%08x)\n", aux);
 #else
-    /* Cortex-A15: the L2 cache lives inside the cluster and follows the
-     * normal cache enable, there is nothing to program here. */
+    /* Cortex-A15: L2 lives inside the cluster and follows SCTLR.C. */
     __asm__ __volatile__("dsb");
-    pr_info("l2c: integrated in the %s cluster\n", PLATFORM_CPU_NAME);
+    pr_info("l2c: integrated in %s cluster\n", PLATFORM_CPU_NAME);
 #endif
 }
+
+#endif /* !SRTOS_HOST */

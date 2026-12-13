@@ -72,5 +72,6 @@ struct srt_bootinfo {
 /* loader_flags */
 #define SRT_BOOT_FLAG_FB_VALID (1u << 0)
 #define SRT_BOOT_FLAG_SERIAL_BAIL (1u << 1)
+#define SRT_BOOT_FLAG_SAFE_MODE (1u << 2)
 
 #endif /* SRTOS_BOOTINFO_H */

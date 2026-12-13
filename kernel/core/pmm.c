@@ -1,125 +1,137 @@
 /*
  * SurfaceRT_OS - physical page allocator
  *
- * One bit per 4 KiB page, covering the physical range reported by the loader.
- * The bitmap is statically sized for 2 GiB (the maximum amount of RAM a
- * Surface RT can have) which costs 64 KiB of .bss - a fair trade for simplest
- * possible allocation of contiguous runs (DMA buffers, page tables, the
- * framebuffer back buffers).
+ * One bit per 4 KiB page covering up to 2 GiB (0x80000000..0x100000000).
+ * Uses 64-bit address math throughout so a full 2 GiB board never overflows
+ * 32-bit uptr at the 4 GiB boundary.
  */
 #include <srtos/mm.h>
 #include <srtos/kernel.h>
 #include <srtos/arch.h>
 #include <srtos/string.h>
 
-#define MAX_PAGES (2u * 1024u * 1024u)   /* 2 GiB / 4 KiB */
+#define MAX_PAGES (512u * 1024u) /* 2 GiB / 4 KiB = 524,288 pages (64 KiB bitmap) */
 #define BITMAP_WORDS (MAX_PAGES / 32u)
 
-static u32 page_bitmap[BITMAP_WORDS];   /* 1 = used */
+static u32 page_bitmap[BITMAP_WORDS]; /* 1 = used or reserved */
 static uptr g_base;
-static u32 g_pages;                     /* pages covered by the bitmap */
+static u32 g_pages;
 static u32 g_used;
 static u32 g_reserved;
 
 static inline int test_bit(u32 n)
 {
-    return (page_bitmap[n / 32] >> (n % 32)) & 1u;
+    return (page_bitmap[n / 32u] >> (n % 32u)) & 1u;
 }
 
 static inline void set_bit(u32 n)
 {
-    page_bitmap[n / 32] |= BIT(n % 32);
+    page_bitmap[n / 32u] |= BIT(n % 32u);
 }
 
 static inline void clear_bit(u32 n)
 {
-    page_bitmap[n / 32] &= ~BIT(n % 32);
+    page_bitmap[n / 32u] &= ~BIT(n % 32u);
+}
+
+static void reserve_range(u64 start64, u64 stop64)
+{
+    u64 base64 = (u64)g_base;
+    u64 top64 = base64 + (u64)g_pages * PAGE_SIZE;
+    u32 p, p_end;
+
+    if (stop64 <= base64 || start64 >= top64) {
+        return;
+    }
+    if (start64 < base64) {
+        start64 = base64;
+    }
+    if (stop64 > top64) {
+        stop64 = top64;
+    }
+    start64 = start64 & ~((u64)PAGE_SIZE - 1ull);
+    stop64 = (stop64 + PAGE_SIZE - 1ull) & ~((u64)PAGE_SIZE - 1ull);
+    p = (u32)((start64 - base64) / PAGE_SIZE);
+    p_end = (u32)((stop64 - base64) / PAGE_SIZE);
+    if (p_end > g_pages) {
+        p_end = g_pages;
+    }
+    for (; p < p_end; p++) {
+        if (!test_bit(p)) {
+            set_bit(p);
+            g_reserved++;
+        }
+    }
 }
 
 void pmm_init(const struct srt_bootinfo *bi)
 {
-    uptr end = 0;
+    u64 end = 0;
     u32 i, pages;
 
     memset(page_bitmap, 0xFF, sizeof(page_bitmap));
+    g_reserved = 0;
+    g_used = 0;
+
     if (!bi || !bi->mem_region_count) {
-        /* no memory map: assume 512 MiB at the Tegra 3 RAM base */
         g_base = 0x80000000u;
-        g_pages = 512u * 1024u * 1024u / PAGE_SIZE;
+        g_pages = (512u * 1024u * 1024u) / PAGE_SIZE;
         for (i = 0; i < g_pages; i++) {
             clear_bit(i);
         }
-        g_used = 0;
         return;
     }
 
-    g_base = (uptr)bi->ram_base & PAGE_MASK;
+    g_base = (uptr)(bi->ram_base ? (bi->ram_base & ~(u64)(PAGE_SIZE - 1u))
+                                 : 0x80000000ull);
     for (i = 0; i < bi->mem_region_count; i++) {
         const struct srt_mem_region *r = &bi->mem[i];
         if (r->type == SRT_MEM_USABLE || r->type == SRT_MEM_ACPI ||
             r->type == SRT_MEM_RUNTIME || r->type == SRT_MEM_FRAMEBUFFER ||
             r->type == SRT_MEM_RESERVED) {
-            uptr e = r->base + r->size;
+            u64 e = r->base + r->size;
+            if (e > 0x100000000ull) {
+                e = 0x100000000ull;
+            }
             if (e > end) {
                 end = e;
             }
         }
     }
-    if (end <= g_base) {
+    if (end <= (u64)g_base) {
         g_base = 0x80000000u;
-        end = g_base + 512u * 1024u * 1024u;
+        end = (u64)g_base + 512ull * 1024ull * 1024ull;
     }
-    pages = (u32)((end - g_base) / PAGE_SIZE);
+    pages = (u32)((end - (u64)g_base) / PAGE_SIZE);
     if (pages > MAX_PAGES) {
         pages = MAX_PAGES;
     }
     g_pages = pages;
 
-    /* everything free first */
+    /* Mark everything free first, then reserve non-usable regions. */
     for (i = 0; i < g_pages; i++) {
         clear_bit(i);
     }
-    /* then reserve what is not usable */
     for (i = 0; i < bi->mem_region_count; i++) {
         const struct srt_mem_region *r = &bi->mem[i];
-        uptr start, stop;
-        u32 p;
-
         if (r->type == SRT_MEM_USABLE) {
             continue;
         }
-        start = ALIGN_DOWN((uptr)r->base, PAGE_SIZE);
-        stop = ALIGN_UP((uptr)r->base + (uptr)r->size, PAGE_SIZE);
-        if (start < g_base) {
-            start = g_base;
-        }
-        if (stop > g_base + (uptr)g_pages * PAGE_SIZE) {
-            stop = g_base + (uptr)g_pages * PAGE_SIZE;
-        }
-        for (p = (u32)((start - g_base) / PAGE_SIZE);
-             p < (u32)((stop - g_base) / PAGE_SIZE) && p < g_pages; p++) {
-            set_bit(p);
-            g_reserved++;
-        }
+        reserve_range(r->base, r->base + r->size);
     }
 
-    /* reserve the kernel image and the page tables */
+    /* Always reserve bootinfo, framebuffer, and kernel image. */
+    reserve_range((u64)(uptr)bi, (u64)(uptr)bi + PAGE_SIZE);
+    if ((bi->loader_flags & SRT_BOOT_FLAG_FB_VALID) && bi->fb.phys) {
+        u64 stride = bi->fb.stride ? bi->fb.stride : bi->fb.width;
+        reserve_range(bi->fb.phys, bi->fb.phys + stride * bi->fb.height * 4ull);
+    }
     {
         extern char __kernel_start[], __kernel_end[];
-        uptr kstart = ALIGN_DOWN((uptr)__kernel_start, PAGE_SIZE);
-        uptr kend = ALIGN_UP((uptr)__kernel_end, PAGE_SIZE);
-        uptr p;
-        for (p = kstart; p < kend; p += PAGE_SIZE) {
-            u32 idx = (u32)((p - g_base) / PAGE_SIZE);
-            if (idx < g_pages && !test_bit(idx)) {
-                set_bit(idx);
-                g_reserved++;
-            }
-        }
-        printk("pmm: kernel image 0x%08x-0x%08x reserved\n", (u32)kstart,
-               (u32)kend);
+        reserve_range((u64)(uptr)__kernel_start, (u64)(uptr)__kernel_end);
+        printk("pmm: kernel image 0x%08x-0x%08x reserved\n",
+               (u32)(uptr)__kernel_start, (u32)(uptr)__kernel_end);
     }
-    g_used = 0;
     printk("pmm: %u pages (%u MiB) from 0x%08x, %u reserved\n", g_pages,
            g_pages * 4u / 1024u, (u32)g_base, g_reserved);
 }
@@ -140,7 +152,7 @@ void *pmm_alloc_pages_align(u32 count, u32 align)
             continue;
         }
         if (++run == count) {
-            u32 start = i + 1 - count;
+            u32 start = i + 1u - count;
             u32 k;
             for (k = start; k <= i; k++) {
                 set_bit(k);
@@ -192,7 +204,7 @@ u32 pmm_total_pages(void)
 
 u32 pmm_free_page_count(void)
 {
-    return g_pages > g_used ? g_pages - g_used - g_reserved : 0;
+    return (g_pages > g_used + g_reserved) ? (g_pages - g_used - g_reserved) : 0;
 }
 
 void pmm_dump_stats(void)

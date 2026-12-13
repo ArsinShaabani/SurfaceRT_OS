@@ -14,7 +14,7 @@
 #include <srtos/srdp.h>
 
 #define SRDP_DIRTY_MAX 64
-#define SRDP_RLE_MAX (512 * 1024)
+#define SRDP_RLE_MAX (8u * 1024u * 1024u) /* fits 1920x1080 Surface 2 frame */
 
 struct srdp_dirty {
     u16 x, y, w, h;

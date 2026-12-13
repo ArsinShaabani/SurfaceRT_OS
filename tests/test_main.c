@@ -14,7 +14,11 @@
 #include <srtos/srdp.h>
 #include <srtos/srdp_core.h>
 #include <srtos/sd_bits.h>
+#include <srtos/arch.h>
+#include <srtos/input.h>
+#include <srtos/net.h>
 #include "../boot/elfload.h"
+#include "../boot/efi.h"
 
 static int g_failures;
 static int g_checks;
@@ -459,6 +463,69 @@ static void test_elfload(const char *kernel_path)
     free(image);
 }
 
+/* --------------------------------------------------------------- arch/net --- */
+static void test_efi_and_cache(void)
+{
+    u32 line_shift = 0, ways = 0, sets = 0, way_shift = 0;
+
+    printf("efi abi & arm cache math\n");
+    CHECK_EQ(sizeof(efi_time), 16);
+    CHECK(EFI_ERROR(EFI_LOAD_ERROR));
+    CHECK(EFI_ERROR(EFI_BUFFER_TOO_SMALL));
+    CHECK(!EFI_ERROR(EFI_SUCCESS));
+
+    /* Cortex-A9 L1: 32B line (1), 4-way (3 << 3), 256 sets (255 << 13) */
+    arm_ccsidr_decode((255u << 13) | (3u << 3) | 1u, &line_shift, &ways, &sets, &way_shift);
+    CHECK_EQ(line_shift, 5);
+    CHECK_EQ(ways, 4);
+    CHECK_EQ(sets, 256);
+    CHECK_EQ(way_shift, 30);
+
+    /* Cortex-A15 L1: 64B line (2), 2-way (1 << 3), 256 sets (255 << 13) */
+    arm_ccsidr_decode((255u << 13) | (1u << 3) | 2u, &line_shift, &ways, &sets, &way_shift);
+    CHECK_EQ(line_shift, 6);
+    CHECK_EQ(ways, 2);
+    CHECK_EQ(sets, 256);
+    CHECK_EQ(way_shift, 31);
+
+    /* Cortex-A15 L2: 64B line (2), 16-way (15 << 3), 2048 sets (2047 << 13) */
+    arm_ccsidr_decode((2047u << 13) | (15u << 3) | 2u, &line_shift, &ways, &sets, &way_shift);
+    CHECK_EQ(line_shift, 6);
+    CHECK_EQ(ways, 16);
+    CHECK_EQ(sets, 2048);
+    CHECK_EQ(way_shift, 28);
+}
+
+static void test_net_and_hid(void)
+{
+    char ipbuf[16];
+    u32 ip;
+    /* Minimal 10-byte UDP packet: sport=12345, dport=47777, len=10, cksum=0, data="hi" */
+    u8 udp[10] = { 0x30, 0x39, 0xBA, 0xA1, 0x00, 0x0A, 0x00, 0x00, 'h', 'i' };
+    u16 csum;
+
+    printf("ipv4/udp checksum & hid\n");
+    ip = NET_IPV4_ADDR(192, 168, 1, 50);
+    CHECK_EQ(ip, 0xC0A80132u);
+    CHECK_EQ(strcmp(ip_to_str(ip, ipbuf), "192.168.1.50"), 0);
+    CHECK_EQ(ip_from_str("10.0.2.15"), NET_IPV4_ADDR(10, 0, 2, 15));
+
+    csum = udp_ipv4_checksum(NET_IPV4_ADDR(192, 168, 1, 50),
+                             NET_IPV4_ADDR(192, 168, 1, 1), udp, sizeof(udp));
+    udp[6] = (u8)(csum >> 8);
+    udp[7] = (u8)(csum & 0xFFu);
+    /* Re-computing with checksum field populated must fold to 0 -> 0xFFFF. */
+    CHECK_EQ(udp_ipv4_checksum(NET_IPV4_ADDR(192, 168, 1, 50),
+                               NET_IPV4_ADDR(192, 168, 1, 1), udp, sizeof(udp)),
+             0xFFFFu);
+
+    CHECK_EQ(input_hid_translate(0x04, 0x00), 'a');
+    CHECK_EQ(input_hid_translate(0x04, 0x02), 'A');
+    CHECK_EQ(input_hid_translate(0x1E, 0x00), '1');
+    CHECK_EQ(input_hid_translate(0x1E, 0x20), '!');
+    CHECK_EQ(input_hid_translate(0x28, 0x00), '\r');
+}
+
 int main(int argc, char **argv)
 {
     const char *kernel = (argc > 1) ? argv[1] : "../build/kernel/KERNEL.ELF";
@@ -471,6 +538,8 @@ int main(int argc, char **argv)
     test_srdp_rle();
     test_srdp_malformed();
     test_sd_csd();
+    test_efi_and_cache();
+    test_net_and_hid();
     test_elfload(kernel);
 
     printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);

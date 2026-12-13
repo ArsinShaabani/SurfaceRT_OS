@@ -35,10 +35,16 @@ int fb_blit_raw(u32 x, u32 y, u32 w, u32 h, const void *pixels, u32 stride,
                 u32 format);
 void fb_flush(void);
 void fb_draw_text(u32 x, u32 y, const char *text, u32 fg, u32 bg, u32 scale);
+void fb_draw_box(u32 x, u32 y, u32 w, u32 h, u32 border, u32 fill);
+void fb_draw_bar(u32 x, u32 y, u32 w, u32 h, int percent, u32 fg, u32 bg);
+int fb_set_backlight(int percent);
+int fb_get_backlight(void);
 
 /* Console on the framebuffer */
 void fb_register_console(void);
 void fb_console_clear(void);
 void fb_console_scroll(void);
+void fb_console_set_enabled(int enabled);
+int fb_console_is_enabled(void);
 
 #endif

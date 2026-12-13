@@ -1,25 +1,29 @@
 /*
- * SurfaceRT_OS host simulator for the wireless display sink.
- *
- * Runs the *exact* SRDP receive engine that ships in the kernel (srdp_core.c)
- * on the development machine, listening on the real UDP ports, and dumps what
- * the panel would show into PPM files.  That makes the wireless display feature
- * testable without a Surface RT:
- *
- *   ./build/sim/srtos-sim --frames 30 --out /tmp/frames
- *   python3 host/srdisplay/sender.py --host 127.0.0.1 --source test --frames 30
- *
+ * SurfaceRT_OS host simulator for the wireless display sink (POSIX + Windows).
  */
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef int socklen_t;
+#define poll WSAPoll
+#define close_sock closesocket
+#else
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#define close_sock close
+#endif
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include <srtos/srdp.h>
 #include <srtos/srdp_core.h>
@@ -68,18 +72,27 @@ static void write_ppm(const char *dir, unsigned index)
 static void send_reply(int sock, struct sockaddr_in *to, const void *data, int len)
 {
     if (len > 0) {
-        sendto(sock, data, (size_t)len, 0, (struct sockaddr *)to, sizeof(*to));
+        sendto(sock, (const char *)data, (size_t)len, 0,
+               (struct sockaddr *)to, sizeof(*to));
     }
 }
 
 int main(int argc, char **argv)
 {
-    unsigned width = 1366, height = 768;
+    unsigned width = 1920, height = 1080;
     unsigned max_frames = 0, port = SRDP_CTRL_PORT;
-    const char *out_dir = "/tmp";
+    const char *out_dir = ".";
     int ctrl, video;
     struct sockaddr_in addr;
     int i;
+
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "WSAStartup failed\n");
+        return 1;
+    }
+#endif
 
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--width") && i + 1 < argc) {
@@ -106,26 +119,24 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    ctrl = socket(AF_INET, SOCK_DGRAM, 0);
-    video = socket(AF_INET, SOCK_DGRAM, 0);
+    ctrl = (int)socket(AF_INET, SOCK_DGRAM, 0);
+    video = (int)socket(AF_INET, SOCK_DGRAM, 0);
     {
-        /* a full 1366x768 frame arrives as ~3000 datagrams; give the kernel
-         * room to hold them while we decode */
         int rcvbuf = 8 * 1024 * 1024;
-        setsockopt(ctrl, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-        setsockopt(video, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+        setsockopt(ctrl, SOL_SOCKET, SO_RCVBUF, (const char *)&rcvbuf, sizeof(rcvbuf));
+        setsockopt(video, SOL_SOCKET, SO_RCVBUF, (const char *)&rcvbuf, sizeof(rcvbuf));
     }
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons((unsigned short)port);
     if (bind(ctrl, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        fprintf(stderr, "bind ctrl %u: %s\n", port, strerror(errno));
+        fprintf(stderr, "bind ctrl %u failed\n", port);
         return 1;
     }
     addr.sin_port = htons((unsigned short)(port + 1));
     if (bind(video, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        fprintf(stderr, "bind video %u: %s\n", port + 1, strerror(errno));
+        fprintf(stderr, "bind video %u failed\n", port + 1);
         return 1;
     }
     printf("srtos-sim: sink ready on udp %u/%u, panel %ux%u\n", port, port + 1,
@@ -150,13 +161,13 @@ int main(int argc, char **argv)
             struct sockaddr_in from;
             socklen_t fromlen = sizeof(from);
             struct srdp_event ev;
-            ssize_t n;
+            int n;
 
             if (!(fds[i].revents & POLLIN)) {
                 continue;
             }
-            n = recvfrom(fds[i].fd, buf, sizeof(buf), 0,
-                         (struct sockaddr *)&from, &fromlen);
+            n = (int)recvfrom(fds[i].fd, (char *)buf, sizeof(buf), 0,
+                              (struct sockaddr *)&from, &fromlen);
             if (n <= 0) {
                 continue;
             }
@@ -167,7 +178,7 @@ int main(int argc, char **argv)
             case SRDP_EV_HELLO: {
                 unsigned char out[128];
                 int len = srdp_build_hello_ack(&g_sink, out, sizeof(out),
-                                              SRDP_FMT_BGRA, SRDP_MAX_DATAGRAM);
+                                               SRDP_FMT_BGRA, SRDP_MAX_DATAGRAM);
                 g_sink.host_ip = from.sin_addr.s_addr;
                 g_sink.host_ctrl_port = ntohs(from.sin_port);
                 send_reply(ctrl, &from, out, len);
@@ -217,5 +228,10 @@ int main(int argc, char **argv)
            g_sink.frames, g_dirty_blits, g_sink.dropped_rects,
            g_sink.dropped_frames, g_sink.bytes_in / 1024, g_frames_written,
            g_keyframes);
+    close_sock(ctrl);
+    close_sock(video);
+#ifdef _WIN32
+    WSACleanup();
+#endif
     return g_sink.frames > 0 ? 0 : 1;
 }

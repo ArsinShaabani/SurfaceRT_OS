@@ -1,10 +1,12 @@
-"""Minimal GPT writer (protective MBR + primary and backup headers).
+"""Minimal GPT writer & verifier (protective MBR + primary and backup headers).
 
-Produces a layout that both the Surface RT firmware and Linux' tools accept:
-LBA 0 protective MBR, LBA 1 GPT header, LBA 2..33 partition entries, then a
-mirrored header/entry set at the end of the disk.
+Produces a 1 MiB-aligned layout accepted by Surface 2 / Surface RT UEFI and
+Linux/Windows partitioning tools: LBA 0 protective MBR, LBA 1 primary GPT
+header, LBA 2..33 partition entries, and mirrored backup header/entries at the
+end of the image.
 """
 
+import hashlib
 import struct
 import zlib
 
@@ -19,7 +21,7 @@ TYPE_MS_BASIC = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
 
 
 def guid_bytes(text):
-    """Pack a GUID string into the 16 byte mixed endian GPT form."""
+    """Pack a GUID string into the 16-byte mixed-endian GPT form."""
     parts = text.replace("{", "").replace("}", "").split("-")
     if len(parts) != 5:
         raise ValueError("invalid GUID %r" % text)
@@ -29,6 +31,16 @@ def guid_bytes(text):
     d4 = bytes.fromhex(parts[3])
     d5 = bytes.fromhex(parts[4])
     return struct.pack("<IHH", d1, d2, d3) + d4 + d5
+
+
+def unique_part_guid(index, part):
+    """Generate a deterministic, unique RFC-4122-shaped GUID per partition."""
+    seed = ("SRTOS-PART:%d:%s:%d:%d" % (
+        index, part.get("name", ""), part["start"], part["sectors"])).encode("utf-8")
+    digest = bytearray(hashlib.sha256(seed).digest()[:16])
+    digest[6] = (digest[6] & 0x0F) | 0x40
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    return bytes(digest)
 
 
 def _header(current, backup, first_usable, last_usable, disk_guid, entries_lba,
@@ -51,24 +63,27 @@ def _header(current, backup, first_usable, last_usable, disk_guid, entries_lba,
 
 
 def build(image, partitions):
-    """Write a GPT into `image` (a bytearray) describing `partitions`.
-
-    partitions: list of dicts with start (LBA), sectors, type (GUID), name.
-    """
+    """Write protective MBR + primary/backup GPT into `image` (bytearray)."""
     total_sectors = len(image) // SECTOR
     first_usable = 2 + ENTRY_SECTORS
     last_usable = total_sectors - 2 - ENTRY_SECTORS
 
     entries = bytearray(ENTRY_COUNT * ENTRY_SIZE)
+    prev_end = first_usable - 1
     for i, part in enumerate(partitions):
         off = i * ENTRY_SIZE
-        if part["start"] < first_usable or part["start"] + part["sectors"] - 1 > last_usable:
-            raise ValueError("partition %d does not fit the usable area" % i)
+        end_lba = part["start"] + part["sectors"] - 1
+        if part["start"] < first_usable or end_lba > last_usable:
+            raise ValueError("partition %d (%s) does not fit usable area [%d..%d]"
+                             % (i, part.get("name", ""), first_usable, last_usable))
+        if part["start"] <= prev_end:
+            raise ValueError("partition %d overlaps previous partition" % i)
+        prev_end = end_lba
         entries[off:off + 16] = guid_bytes(part.get("type", TYPE_LINUX_DATA))
         entries[off + 16:off + 32] = guid_bytes(part["guid"]) if part.get("guid") \
-            else bytes(range(16))
+            else unique_part_guid(i, part)
         struct.pack_into("<Q", entries, off + 32, part["start"])
-        struct.pack_into("<Q", entries, off + 40, part["start"] + part["sectors"] - 1)
+        struct.pack_into("<Q", entries, off + 40, end_lba)
         struct.pack_into("<Q", entries, off + 48, 0)
         name = part.get("name", "").encode("utf-16-le")[:70]
         entries[off + 56:off + 56 + len(name)] = name
@@ -76,7 +91,6 @@ def build(image, partitions):
     entries_crc = zlib.crc32(bytes(entries)) & 0xFFFFFFFF
     disk_guid = guid_bytes("5352544F-0001-4000-8000-5352544F534F")
 
-    # protective MBR
     mbr = bytearray(SECTOR)
     mbr[446] = 0x00
     mbr[450] = 0xEE
@@ -95,8 +109,44 @@ def build(image, partitions):
     image[backup_entries_lba * SECTOR:(backup_entries_lba + ENTRY_SECTORS) * SECTOR] = entries
     backup = _header(total_sectors - 1, 1, first_usable, last_usable, disk_guid,
                      backup_entries_lba, entries_crc)
-    image[(total_sectors - 1) * SECTOR:total_sectors * SECTOR] =         backup + bytes(SECTOR - len(backup))
+    image[(total_sectors - 1) * SECTOR:total_sectors * SECTOR] = \
+        backup + bytes(SECTOR - len(backup))
     return image
+
+
+def verify_gpt(image):
+    """Verify protective MBR, primary & backup GPT headers, and entry CRCs."""
+    total_sectors = len(image) // SECTOR
+    if total_sectors < 68:
+        raise ValueError("image too small for GPT")
+    if image[510] != 0x55 or image[511] != 0xAA or image[450] != 0xEE:
+        raise ValueError("missing protective MBR")
+
+    def check_hdr(lba, expect_my, expect_alt):
+        off = lba * SECTOR
+        h = bytearray(image[off:off + 92])
+        if h[0:8] != b"EFI PART":
+            raise ValueError("missing EFI PART signature at LBA %d" % lba)
+        stored_crc = struct.unpack_from("<I", h, 16)[0]
+        struct.pack_into("<I", h, 16, 0)
+        calc_crc = zlib.crc32(bytes(h)) & 0xFFFFFFFF
+        if stored_crc != calc_crc:
+            raise ValueError("GPT header CRC mismatch at LBA %d" % lba)
+        my_lba = struct.unpack_from("<Q", h, 24)[0]
+        alt_lba = struct.unpack_from("<Q", h, 32)[0]
+        entries_lba = struct.unpack_from("<Q", h, 72)[0]
+        count = struct.unpack_from("<I", h, 80)[0]
+        esize = struct.unpack_from("<I", h, 84)[0]
+        entries_crc = struct.unpack_from("<I", h, 88)[0]
+        if my_lba != expect_my or alt_lba != expect_alt:
+            raise ValueError("GPT LBA mismatch at LBA %d" % lba)
+        tbl = image[entries_lba * SECTOR:entries_lba * SECTOR + count * esize]
+        if (zlib.crc32(bytes(tbl)) & 0xFFFFFFFF) != entries_crc:
+            raise ValueError("GPT partition entries CRC mismatch for LBA %d" % lba)
+
+    check_hdr(1, 1, total_sectors - 1)
+    check_hdr(total_sectors - 1, total_sectors - 1, 1)
+    return True
 
 
 def read(image):
@@ -115,6 +165,7 @@ def read(image):
         out.append({
             "index": i + 1,
             "type": e[:16].hex(),
+            "guid": e[16:32].hex(),
             "start": struct.unpack_from("<Q", e, 32)[0],
             "sectors": struct.unpack_from("<Q", e, 40)[0] - struct.unpack_from("<Q", e, 32)[0] + 1,
             "name": e[56:128].decode("utf-16-le", "ignore").rstrip("\x00"),

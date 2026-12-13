@@ -1,7 +1,7 @@
 # SurfaceRT_OS - top level build
 #
-#   make                          build for the Surface RT (Tegra 3, default)
-#   make PLATFORM=tegra114        build for the Surface 2 / "Surface RT 2" (Tegra 4)
+#   make                          build for the Surface 2 / "Surface RT 2" (Tegra 4, default)
+#   make PLATFORM=tegra30         build for the Surface RT (Tegra 3)
 #   make image      only rebuild the images in dist/
 #   make test       host unit tests (no ARM hardware needed)
 #   make usb        complete USB package (image + flashers + unlock guide)
@@ -19,7 +19,7 @@
 PYTHON   ?= python3
 BUILD    ?= build
 OUT      ?= dist
-PLATFORM ?= tegra30
+PLATFORM ?= tegra114
 CMD      := $(PYTHON) scripts/build.py --build-dir $(BUILD) --out $(OUT) --platform $(PLATFORM)
 
 .PHONY: all boot kernel services image images usb test sim clean doctor help

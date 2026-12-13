@@ -16,6 +16,7 @@
 
 struct fb_surface g_fb;
 static int g_ready;
+static int g_console_enabled = 1;
 
 /* ---------------------------------------------------------------- 5x7 font --- */
 /* One byte per column, bit 0 = top row.  Lower case maps to upper case. */
@@ -277,6 +278,41 @@ void fb_draw_text(u32 x, u32 y, const char *text, u32 fg, u32 bg, u32 scale)
     }
 }
 
+void fb_draw_box(u32 x, u32 y, u32 w, u32 h, u32 border, u32 fill)
+{
+    if (!g_ready || w < 4 || h < 4) {
+        return;
+    }
+    fb_fill_rect(x, y, w, h, border);
+    fb_fill_rect(x + 2, y + 2, w - 4, h - 4, fill);
+}
+
+void fb_draw_bar(u32 x, u32 y, u32 w, u32 h, int percent, u32 fg, u32 bg)
+{
+    u32 fill_w;
+    if (percent < 0) {
+        percent = 0;
+    }
+    if (percent > 100) {
+        percent = 100;
+    }
+    fb_fill_rect(x, y, w, h, bg);
+    fill_w = (w * (u32)percent) / 100u;
+    if (fill_w) {
+        fb_fill_rect(x, y, fill_w, h, fg);
+    }
+}
+
+void fb_console_set_enabled(int enabled)
+{
+    g_console_enabled = enabled ? 1 : 0;
+}
+
+int fb_console_is_enabled(void)
+{
+    return g_console_enabled;
+}
+
 /* ---------------------------------------------------------------- console --- */
 #define CON_SCALE 2
 #define CHAR_W ((FONT_W + 1) * CON_SCALE)
@@ -288,7 +324,13 @@ static struct console g_fb_console;
 
 static void fb_console_putc(char c)
 {
-    if (!g_ready) {
+    if (!g_ready || !g_console_enabled) {
+        return;
+    }
+    if (c == '\b') {
+        if (g_col > 0) {
+            g_col--;
+        }
         return;
     }
     if (c == '\n') {

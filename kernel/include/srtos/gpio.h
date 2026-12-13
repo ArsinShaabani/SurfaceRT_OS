@@ -12,6 +12,7 @@ int gpio_get_value(int pin);
 int gpio_request(int pin, const char *owner);
 void gpio_free(int pin);
 void gpio_dump(void);
+void buttons_poll_dump(void);
 
 #define TEGRA_GPIO(port, bit) (((port) * 8) + (bit))
 

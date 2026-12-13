@@ -6,20 +6,18 @@ survived.  Be honest with yourself about the difference before flashing a device
 
 | Driver | File | State | Notes |
 |---|---|---|---|
-| UART-A console + RX interrupt | `drivers/serial/uart_tegra.c` | implemented | 115200 8N1, 256 byte RX ring, shell input |
-| GPIO | `drivers/gpio/gpio_tegra.c` | implemented | CNF/OE/OUT/IN, pin ownership table |
-| Pin mux | `platform/tegra30/tegra30.h` | partially | only the pins the drivers need |
-| I2C (polled master) | `drivers/i2c/i2c_tegra.c` | implemented | CMD1 + repeated start read, timeouts on every transaction |
-| MAX77663 PMIC | `drivers/pmic/max77663.c` | implemented | power off, reboot, RTC, presence probe |
-| Fuel gauge | same file | implemented | single SOC register read |
-| SDHCI host (eMMC/microSD) | `drivers/block/sdmmc_tegra.c` | implemented | reset, clock, SD + MMC identification, CSD v2, PIO multi-block |
-| SDIO transport | `drivers/block/sdmmc_tegra.c` | implemented | CMD52/CMD53 for the Wi-Fi module |
-| Display controller | `drivers/video/dc_tegra.c` | implemented | window A programming + vblank flip; panel timing is left as the firmware set it |
-| Framebuffer + console | `drivers/video/fb.c` | implemented | 5x7 font, scrolling console, format converting blitter |
-| EHCI host + HID keyboard | `drivers/usb/ehci_tegra.c` | implemented | controller reset, port reset, control transfers via qTD chains, boot-protocol polling |
-| Marvell 88W8797 Wi-Fi | `drivers/net/wlan_88w8797.c` | transport done, firmware required | needs `/firmware/88w8797.bin`; no interface is registered without it |
-| Thermal / fuse | `drivers/misc/tegra_misc.c` | partial | chip ID + revision; temperature needs the per-SKU calibration table |
-| Input core | `drivers/input/input.c` | implemented | queue, keymap, shell injection |
+| UART-A console + RX interrupt | `drivers/serial/uart_tegra.c` | implemented | CAR clock guard, 115200 8N1 (or firmware baud preserved), MCR=0x03 (DTR\|RTS), 256 byte RX ring |
+| GPIO | `drivers/gpio/gpio_tegra.c` | implemented | 256 pins (8 banks), atomic masked CNF/OE/OUT writes (`+0x80/+0x90/+0xA0`), HW button polling |
+| Pin mux & board map | `platform/tegra114/tegra114.h`, `platform/tegra30/tegra30.h` | partial | Surface 2 DTS board wiring + Surface RT wiring; full pinmux table not yet driven |
+| I2C (polled master) | `drivers/i2c/i2c_tegra.c` | implemented | exact 5-controller aperture table + `I2C_CONFIG_LOAD` + `i2c_scan()` |
+| PMIC (Palmas + TPS65090 / MAX77663) | `drivers/pmic/max77663.c` | implemented | `tegra114`: TI TPS65913 Palmas (`0x58`) + TPS65090 (`0x48`) on I2C-4; `tegra30`: MAX77663 (`0x3C`); power off, reboot, RTC |
+| SDHCI host (eMMC/microSD) | `drivers/block/sdmmc_tegra.c` | implemented | 8/16/32-bit MMIO, `tegra114`: eMMC `SDMMC4`, microSD `SDMMC3`, `safemode` read-only guard |
+| SDIO transport | `drivers/block/sdmmc_tegra.c` | implemented | `tegra114`: `SDMMC1` (`tegra30`: `SDMMC2`), CMD52/CMD53 for Marvell Wi-Fi |
+| Display controller + Backlight | `drivers/video/dc_tegra.c`, `drivers/video/fb.c` | implemented | Non-destructive `simplefb` firmware FB handover (1920x1080 / 1366x768), PWM0 + backlight GPIO control |
+| EHCI host + HID keyboard | `drivers/usb/ehci_tegra.c` | implemented | Tegra USB `CAP (+0x100)` / `OP` + `USBMODE=3` host mode, D-cache clean/invalidate around qTD/QH, HID Usage 0x07 |
+| Marvell 88W8897 / 88W8797 Wi-Fi | `drivers/net/wlan_88w8797.c` | transport + FW upload | expects `/firmware/sd8897.bin` (Surface 2) or `/firmware/88w8797.bin`; 802.11 command ring WIP |
+| Thermal / fuse / RTC | `drivers/misc/tegra_misc.c` | partial | `HIDREV` T30/T114 ID, Tegra SoC RTC, NCT1008 (`0x4C` on I2C-2) on `tegra114` |
+| Input core | `drivers/input/input.c` | implemented | queue, USB HID translator, GPIO button injection, shell/UI menu routing |
 
 ## SoC specific pieces (Tegra 3 vs Tegra 4)
 

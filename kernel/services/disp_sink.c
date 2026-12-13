@@ -72,7 +72,7 @@ static void idle_screen(void)
         fb_draw_text(40, 150, line, 0x00A0B8C8, 0, 2);
     }
     if (nd) {
-        snprintf(ipbuf, sizeof(ipbuf), "%s", ip_to_str(nd->ip, ipbuf));
+        ip_to_str(nd->ip, ipbuf);
         fb_draw_text(40, 185, "ip address", 0x00A0B8C8, 0, 2);
         fb_draw_text(200, 185, ipbuf, 0x00FFFFFF, 0, 2);
         fb_draw_text(40, 215, "interface ", 0x00A0B8C8, 0, 2);
@@ -220,12 +220,12 @@ int disp_service_start(u16 port)
     g_ctrl_port = port ? port : SRDP_CTRL_PORT;
     g_video_port = (u16)(g_ctrl_port + 1);
 
-    if (srdp_sink_init(&g_sink, fb->stride, fb->height, sink_alloc,
+    if (srdp_sink_init(&g_sink, fb->width, fb->height, sink_alloc,
                        sink_free) != 0) {
         return -1;
     }
     g_sink.back = g_back;
-    g_sink.width = fb->stride;
+    g_sink.width = fb->width;
     g_sink.height = fb->height;
 
     if (udp_socket_open(g_ctrl_port, ctrl_rx, 0) != 0 ||
@@ -235,10 +235,16 @@ int disp_service_start(u16 port)
     }
     g_running = 1;
     g_window_start = clock_uptime_ms();
-    idle_screen();
     pr_info("disp: sink listening on udp %u (control) and %u (video)\n",
             g_ctrl_port, g_video_port);
     return 0;
+}
+
+void disp_show_idle(void)
+{
+    if (fb_available()) {
+        idle_screen();
+    }
 }
 
 int disp_service_stop(void)

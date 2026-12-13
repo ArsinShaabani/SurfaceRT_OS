@@ -14,8 +14,13 @@ typedef signed char s8;
 typedef signed short s16;
 typedef signed int s32;
 typedef signed long long s64;
+#ifdef SRTOS_HOST
+typedef uintptr_t uptr;
+typedef intptr_t sptr;
+#else
 typedef unsigned long uptr;
 typedef signed long sptr;
+#endif
 typedef unsigned int usize;
 typedef signed int ssize;
 

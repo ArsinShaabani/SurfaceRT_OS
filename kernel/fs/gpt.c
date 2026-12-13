@@ -94,11 +94,16 @@ int part_scan(struct block_device *bd)
             if (nr_partitions >= MAX_PARTITIONS) {
                 break;
             }
-            partitions[nr_partitions].index = j + 1;
-            partitions[nr_partitions].start_lba =
-                (u64)readl((uptr)entry + 32) | ((u64)readl((uptr)entry + 36) << 32);
-            partitions[nr_partitions].block_count =
-                (u64)readl((uptr)entry + 40) | ((u64)readl((uptr)entry + 44) << 32);
+            {
+                u64 start_lba = (u64)readl((uptr)entry + 32) |
+                                ((u64)readl((uptr)entry + 36) << 32);
+                u64 end_lba = (u64)readl((uptr)entry + 40) |
+                              ((u64)readl((uptr)entry + 44) << 32);
+                partitions[nr_partitions].index = j + 1;
+                partitions[nr_partitions].start_lba = start_lba;
+                partitions[nr_partitions].block_count =
+                    (end_lba >= start_lba) ? (end_lba - start_lba + 1ull) : 0ull;
+            }
             partitions[nr_partitions].esp = !memcmp(entry, esp_type, 16);
             partitions[nr_partitions].srtos = !memcmp(entry, srtos_type, 16);
             partitions[nr_partitions].bootable = 0;

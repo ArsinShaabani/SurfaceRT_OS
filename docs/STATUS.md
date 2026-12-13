@@ -24,8 +24,10 @@ tell them apart and exactly what differs in the kernel.
 | Wireless display sink (sender -> sink -> framebuffer) | **works on the host**, needs a Wi-Fi or USB netdev on the tablet | `sim/` + `host/srdisplay/sender.py` |
 | Bootable USB image (GPT + FAT32 ESP + installer partition) | **works** | `dist/srtos-usb.img`, verified by the Python tests |
 | Install to internal eMMC | **implemented**, needs a device | `installer_run()` + `install` shell command |
-| Tegra 3 drivers (UART, GPIO, I2C, PMIC, SDHCI, DC, EHCI, SDIO) | **written against the TRM**, not yet validated on hardware | see `docs/DRIVERS.md` |
-| Wi-Fi (Marvell 88W8797) | **SDIO enumeration + firmware upload path**; needs the vendor firmware blob, which cannot be redistributed | `kernel/drivers/net/wlan_88w8797.c` |
+| Tegra 3 / Tegra 4 drivers (UART, GPIO, I2C, PMIC Palmas/TPS65090/MAX77663, SDHCI, DC simplefb + PWM0, EHCI, SDIO) | **written against the TRM + Surface 2 DTS**, compiled cleanly, not yet validated on physical hardware | see `docs/DRIVERS.md` |
+| Wi-Fi (Marvell 88W8897 / 88W8797) | **SDIO enumeration + firmware upload path**; needs the proprietary vendor firmware blob (`sd8897.bin` / `88w8797.bin`) + 802.11 command ring bring-up | `kernel/drivers/net/wlan_88w8797.c` |
+| On-Screen Control Center + Hardware Button UI | **host-compiled & unit-tested** (`ui_menu` + `dmesg` + `selftest`) | `kernel/services/ui_menu.c` |
+| Bootable USB Creator (GUI + CLI) | **tested on host** (`srtos_usb_creator.py` + `verify_stick.py`) | `tools/usb/srtos_usb_creator.py` |
 | Secure Boot on a stock Surface RT | **blocked by the device**, not by this project | `docs/BOOT-AND-SECUREBOOT.md` |
 
 ## What is verified by CI
@@ -55,10 +57,11 @@ The simulator links the exact `srdp_core.c` that ships in the kernel.
 
 1. **Secure Boot.** A stock Surface RT will refuse to run unsigned `BOOTARM.EFI`.
    See `docs/BOOT-AND-SECUREBOOT.md` for the options.
-2. **Hardware validation of the drivers.** The register programming comes from
-   the public Tegra 3 TRM, but the panel timing, SDHCI vendor clocks and the
-   EHCI port reset sequence need a logic analyser or at least a serial log from
-   a real device.
+2. **Hardware validation of the drivers.** The register programming and board
+   addresses come from the Tegra 3 / Tegra 4 TRMs and Linux
+   `tegra114-microsoft-surface-2.dts`, but SDHCI vendor clock quirks, EHCI ULPI
+   PHY timing, touchscreen HID/I2C bring-up, and cold-boot behavior still need a
+   live serial/framebuffer log from a real Surface 2 or Surface RT.
 3. **Wi-Fi firmware.** The 88W8797 needs a vendor firmware image. The SDIO
    transport, CCCR probe and the upload path exist; without the blob the driver
    deliberately registers no interface instead of a broken one.

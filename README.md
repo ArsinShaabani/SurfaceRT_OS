@@ -12,8 +12,8 @@ install the OS onto its own eMMC from that stick.
 
 | Device | SoC | CPU | Platform id |
 |---|---|---|---|
-| **Surface RT** (2012, first generation) | NVIDIA Tegra 3 (T30) | 4x Cortex-A9 | `tegra30` (default) |
-| **Surface 2**, the tablet usually called **"Surface RT 2"** (2013) | NVIDIA Tegra 4 (T114) | 4x Cortex-A15 | `tegra114` |
+| **Surface 2**, the tablet usually called **"Surface RT 2"** (2013) | NVIDIA Tegra 4 (T114) | 4x Cortex-A15 | `tegra114` **(default)** |
+| **Surface RT** (2012, first generation) | NVIDIA Tegra 3 (T30) | 4x Cortex-A9 | `tegra30` |
 
 Both are built from the same tree and both are first-class targets;
 `docs/SURFACE-MODELS.md` explains how to tell the two tablets apart and exactly
@@ -41,8 +41,8 @@ USB tooling.  Building locally takes about four seconds and is described below.
 این پروژه یک سیستم‌عامل کامل برای تبلت‌های ARM سرفیس است و **دو مدل** را پشتیبانی
 می‌کند:
 
-* **Surface RT** (نسل اول، ۲۰۱۲) → Tegra 3 (T30)، چهار هسته Cortex-A9 → پلتفرم `tegra30` (پیش‌فرض)
-* **Surface 2** که همان «Surface RT 2» است (۲۰۱۳) → Tegra 4 (T114)، چهار هسته Cortex-A15 → پلتفرم `tegra114`
+* **Surface 2** که همان «Surface RT 2» است (۲۰۱۳) → Tegra 4 (T114)، چهار هسته Cortex-A15 → پلتفرم `tegra114` **(پیش‌فرض)**
+* **Surface RT** (نسل اول، ۲۰۱۲) → Tegra 3 (T30)، چهار هسته Cortex-A9 → پلتفرم `tegra30`
 
 (سرفیس پرو با پردازنده اینتل پشتیبانی نمی‌شود؛ فریمورش و زنجیره بوتش کاملاً متفاوت است.)
 
@@ -63,9 +63,9 @@ USB tooling.  Building locally takes about four seconds and is described below.
 روی **لینوکس / مک**:
 
 ```sh
-./toolchain/fetch-toolchain.sh           # فقط بار اول
-make                                     # برای Surface RT (Tegra 3)
-make PLATFORM=tegra114 OUT=dist/tegra114 # برای Surface 2 / «Surface RT 2» (Tegra 4)
+./toolchain/fetch-toolchain.sh                 # فقط بار اول
+make                                           # پیش‌فرض: Surface 2 / «Surface RT 2» (Tegra 4)
+make PLATFORM=tegra30 OUT=dist/tegra30         # برای Surface RT نسل اول (Tegra 3)
 sudo dd if=dist/srtos-usb.img of=/dev/sdX bs=4M conv=fsync status=progress
 
 # روی تبلت، بعد از بوت از فلش و اتصال کابل سریال (115200):
@@ -79,10 +79,13 @@ python3 host/srdisplay/sender.py --host <IP تبلت> --stats
 روی **ویندوز** (بدون WSL، فقط پایتون ۳ لازم است):
 
 ```bat
-build.cmd                                        :: Surface RT (Tegra 3)
-py scripts\build.py all --platform tegra114 --out dist\tegra114
-                                                 :: Surface 2 / «Surface RT 2» (Tegra 4)
-:: خروجی: dist\srtos-usb.img  ->  با Rufus در حالت DD روی فلش بنویسید
+build.cmd                                        :: پیش‌فرض: Surface 2 / «Surface RT 2» (Tegra 4)
+build.cmd -UsbPackage                            :: خروجی کامل + ابزار ساخت فلش بوتیبل ساده
+py scripts\build.py all --platform tegra30 --out dist\tegra30
+                                                 :: برای Surface RT (Tegra 3)
+:: ابزار گرافیکی/CLI ساخت فلش روی ویندوز:
+dist\usb\create-usb.cmd
+:: یا خروجی ایمیج خام: dist\srtos-usb.img -> Rufus (DD mode) / flash-windows.ps1
 ```
 
 اگر پیام `no arm-none-eabi toolchain found` دیدید، یعنی هنوز کامپایلر نصب نیست؛
@@ -102,8 +105,8 @@ py scripts\build.py all --cross C:\msys64\mingw64\bin   :: یا استفاده �
 ### پکیج کامل USB و بوت روی دستگاه قفل‌شده
 
 ```sh
-make usb PLATFORM=tegra114 OUT=dist/tegra114      # Surface 2 / «Surface RT 2»
-make usb                                          # Surface RT
+make usb                                          # Surface 2 / «Surface RT 2» (پیش‌فرض)
+make usb PLATFORM=tegra30 OUT=dist/tegra30        # Surface RT
 ```
 
 خروجی در `dist/.../usb/` یک پوشه‌ی خودکفاست: ایمیج خام + فلاشر ویندوز
@@ -188,13 +191,15 @@ unsigned loader until it is switched off.  `make usb` builds a self-contained
 folder:
 
 ```sh
-make usb PLATFORM=tegra114 OUT=dist/tegra114     # -> dist/tegra114/usb/
+make usb                                          # -> dist/usb/ (Surface 2 / tegra114 default)
 ```
 
 ```
-dist/tegra114/usb/
+dist/usb/
   srtos-usb.img        the bootable image (GPT + ESP + install partition)
-  flash-windows.ps1    elevated, only offers removable disks, verifies the write
+  create-usb.cmd       one-click GUI/CLI Bootable USB Creator (Simple FAT32 or Raw GPT)
+  srtos_usb_creator.py interactive creator + Surface 2 unlock/boot guide
+  flash-windows.ps1    elevated raw flasher, removable disks only, verifies write
   flash-linux.sh       same rules, dd + read back
   verify_stick.py      GPT / ESP / PE loader / kernel platform checks
   device-check.ps1     run on the tablet: model, UEFI version, Secure Boot
@@ -219,8 +224,8 @@ srtos> disp start
 python3 host/srdisplay/sender.py --host 192.168.1.50 --stats
 ```
 
-The sink decodes dirty rectangles into a 4 MiB back buffer and blits them at
-native 1366x768.  Loss only costs the affected rectangle, and the sink asks for a
+The sink decodes dirty rectangles into an 8 MiB back buffer and blits them at
+native 1920x1080 (Surface 2) or 1366x768 (Surface RT).  Loss only costs the affected rectangle, and the sink asks for a
 keyframe when it drops one.  Protocol: `docs/PROTOCOL.md`; usage and tuning:
 `docs/WIRELESS-DISPLAY.md`.
 

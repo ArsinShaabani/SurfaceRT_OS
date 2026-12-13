@@ -43,18 +43,19 @@ not in the loader.
 ## Building for each one
 
 ```sh
-# Surface RT (Tegra 3) - the default
+# Surface 2 / "Surface RT 2" (Tegra 4) - the default
 make
+make usb
 
-# Surface 2 / "Surface RT 2" (Tegra 4)
-make PLATFORM=tegra114 OUT=dist/tegra114
+# Surface RT (Tegra 3)
+make PLATFORM=tegra30 OUT=dist/tegra30
 ```
 
 On Windows:
 
 ```bat
-py scripts\build.py all
-py scripts\build.py all --platform tegra114 --out dist\tegra114
+py scripts\build.py all --usb-package
+py scripts\build.py all --platform tegra30 --out dist\tegra30
 ```
 
 Two short commands that show what a build is for:
@@ -85,11 +86,14 @@ Neither has been run on a real tablet: that is what `docs/STATUS.md` and
 hardware eyes most, because:
 
 1. the panel timing is still whatever the firmware programmed (the kernel only
-   takes over the window), so 1920x1080 works through the firmware
-   framebuffer even before the display controller driver is validated;
-2. the board wiring in `tegra114.h` (eMMC on SDMMC4, microSD on SDMMC1, Wi-Fi on
-   SDMMC2, MAX77663 at I2C-4/0x3C) is the Surface RT topology carried over -
-   `blk`, `i2c` and `drivers` in the shell will confirm or refute it in
-   seconds;
+   reads the live framebuffer / window state in `simplefb` mode), so 1920x1080
+   works through the firmware framebuffer and PWM0 backlight control works
+   separately;
+2. `tegra114.h` and the multi-PMIC driver reflect the real Surface 2 wiring from
+   Linux `tegra114-microsoft-surface-2.dts` (eMMC on SDMMC4, microSD on SDMMC3,
+   Marvell 88W8897 Wi-Fi on SDMMC1, TI TPS65913 Palmas at I2C-4 `0x58` +
+   TPS65090 at I2C-4 `0x48`, NCT1008 thermal sensor at I2C-2 `0x4C`, hardware
+   buttons via Tegra GPIO) - `sysinfo`, `i2c scan`, `temp`, `buttons` and `blk`
+   in the shell or on-screen Control Center let you inspect them immediately;
 3. Secure Boot is locked on the Surface 2 as well, for the same reasons as the
    Surface RT (`docs/BOOT-AND-SECUREBOOT.md`).
