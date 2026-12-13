@@ -176,12 +176,11 @@ static int mmc_send_cmd(struct sdmmc_host *h, u32 idx, u32 arg, u32 flags,
     return 0;
 }
 
-static int mmc_pio_transfer(struct sdmmc_host *h, u32 addr, u32 blocks, void *buf,
-                            int write)
+static int mmc_pio_cmd(struct sdmmc_host *h, u16 cmd_idx, u32 arg, u32 blocks,
+                       void *buf, int write)
 {
     u32 *p = (u32 *)buf;
     u32 b, w;
-    u16 cmd_idx = write ? (blocks > 1u ? 25u : 24u) : (blocks > 1u ? 18u : 17u);
     u16 xfer_mode = (u16)((blocks > 1u ? (BIT(5) | BIT(1)) : 0u) |
                           (write ? 0u : BIT(4)));
     u16 cmd_reg = (u16)((cmd_idx << 8) | BIT(5) | BIT(4) | BIT(3) | 0x02u);
@@ -196,7 +195,7 @@ static int mmc_pio_transfer(struct sdmmc_host *h, u32 addr, u32 blocks, void *bu
     mmc_wr16(h, SDHCI_ERROR_INT_STATUS, 0xFFFFu);
     mmc_wr16(h, SDHCI_BLOCK_SIZE, 512u);
     mmc_wr16(h, SDHCI_BLOCK_COUNT, (u16)blocks);
-    mmc_wr32(h, SDHCI_ARGUMENT, addr);
+    mmc_wr32(h, SDHCI_ARGUMENT, arg);
     mmc_wr16(h, SDHCI_TRANSFER_MODE, xfer_mode);
     mmc_wr16(h, SDHCI_COMMAND, cmd_reg);
 
@@ -256,6 +255,13 @@ static int mmc_pio_transfer(struct sdmmc_host *h, u32 addr, u32 blocks, void *bu
         (void)mmc_send_cmd(h, 12u, 0, 0x03u | 0x18u, 0); /* STOP_TRANSMISSION */
     }
     return 0;
+}
+
+static int mmc_pio_transfer(struct sdmmc_host *h, u32 addr, u32 blocks, void *buf,
+                            int write)
+{
+    u16 cmd_idx = write ? (blocks > 1u ? 25u : 24u) : (blocks > 1u ? 18u : 17u);
+    return mmc_pio_cmd(h, cmd_idx, addr, blocks, buf, write);
 }
 
 #define CMD_RESP_NONE    0x00u
@@ -338,11 +344,14 @@ static int sdmmc_identify(struct sdmmc_host *h, int is_sd)
         return -1;
     }
     {
-        u32 c_size = extract_bits(resp, 48, 69);
-        u32 c_size_mult = extract_bits(resp, 39, 41);
-        u32 read_bl_len = extract_bits(resp, 80, 83);
-        if (is_sd && (extract_bits(resp, 118, 119) == 1u || c_size >= 0x0FFFu)) {
-            h->capacity_blocks = (c_size + 1u) * 1024u;
+        /* SDHCI R2 shifts the 128-bit CSD right by 8 bits (CRC7 + end bit stripped),
+         * so CSD[s..e] lives at bits [(s - 8)..(e - 8)] in resp[0..3]. */
+        u32 c_size = extract_bits(resp, 40, 61);
+        u32 c_size_mult = extract_bits(resp, 31, 33);
+        u32 read_bl_len = extract_bits(resp, 72, 75);
+        if (is_sd && (extract_bits(resp, 110, 111) == 1u || c_size >= 0x0FFFu)) {
+            u32 c_size_v2 = extract_bits(resp, 40, 61);
+            h->capacity_blocks = (c_size_v2 + 1u) * 1024u;
         } else {
             u64 blocks = (u64)(c_size + 1u) << (c_size_mult + 2u);
             u64 bytes = blocks << read_bl_len;
@@ -352,6 +361,19 @@ static int sdmmc_identify(struct sdmmc_host *h, int is_sd)
 
     if (mmc_send_cmd(h, 7, h->rca << 16, CMD_RESP_48_BUSY | CMD_CRC_CHECK, 0) != 0) {
         return -1;
+    }
+    mmc_send_cmd(h, 16, 512, CMD_RESP_48, 0);
+    if (!is_sd) {
+        static u8 ext_csd[512] __aligned(4);
+        memset(ext_csd, 0, sizeof(ext_csd));
+        if (mmc_pio_cmd(h, 8u, 0u, 1u, ext_csd, 0) == 0) {
+            u32 sec_count = (u32)ext_csd[212] | ((u32)ext_csd[213] << 8) |
+                            ((u32)ext_csd[214] << 16) | ((u32)ext_csd[215] << 24);
+            if (sec_count > 0u) {
+                h->capacity_blocks = sec_count;
+                h->high_capacity = 1;
+            }
+        }
     }
     if (is_sd) {
         if (sd_send_acmd(h, 6, 2, 0) == 0) {
@@ -371,7 +393,6 @@ static int sdmmc_identify(struct sdmmc_host *h, int is_sd)
             mmc_set_bus_width(h, 1);
         }
     }
-    mmc_send_cmd(h, 16, 512, CMD_RESP_48, 0);
     mmc_set_clock(h, 25000000);
     return 0;
 }

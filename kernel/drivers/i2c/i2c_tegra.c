@@ -1,9 +1,10 @@
 /*
- * SurfaceRT_OS - Tegra I2C controller (single-master register mode)
+ * SurfaceRT_OS - Tegra I2C controller (Packet Mode master)
  *
  * Uses the real Tegra 3/4 I2C base addresses (0x7000C000, 0x7000C400,
- * 0x7000C500, 0x7000C700, 0x7000D000), checks CAR clock/reset per bus, and
- * triggers I2C_CONFIG_LOAD after divider/config updates.
+ * 0x7000C500, 0x7000C700, 0x7000D000), preserves firmware clock divisors,
+ * and drives the hardware Packet Mode TX/RX FIFOs so multi-byte HID-over-I2C,
+ * PMIC, and thermal reads complete cleanly with genuine NO_ACK detection.
  */
 #include <srtos/i2c.h>
 #include <srtos/kernel.h>
@@ -30,6 +31,18 @@ static void i2c_config_load(uptr base)
     }
 }
 
+static void i2c_flush_fifos(uptr base)
+{
+    u64 start = clock_uptime_us();
+    u32 spin = 0;
+    writel(I2C_FIFO_TX_FLUSH | I2C_FIFO_RX_FLUSH, base + I2C_FIFO_CONTROL);
+    while (readl(base + I2C_FIFO_CONTROL) & (I2C_FIFO_TX_FLUSH | I2C_FIFO_RX_FLUSH)) {
+        if ((clock_uptime_us() - start) > 2000ull || ++spin > I2C_SPIN_MAX) {
+            break;
+        }
+    }
+}
+
 int i2c_init(void)
 {
     int bus, alive = 0;
@@ -40,105 +53,171 @@ int i2c_init(void)
             g_bus_ready[bus] = 0;
             continue;
         }
-        writel(I2C_CNFG_NEW_MASTER, base + I2C_CNFG);
-        writel(0xFFFFFFFFu, base + I2C_INTR_MASK);
+        /* Preserve firmware's I2C_CLK_DIV; switch to Packet Mode master. */
+        writel(0u, base + I2C_INT_MASK);
+        writel(0xFFFFFFFFu, base + I2C_INT_STATUS);
+        writel(I2C_CNFG_NEW_MASTER | I2C_CNFG_PACKET_MODE_EN | I2C_CNFG_DEBOUNCE_2,
+               base + I2C_CNFG);
+        i2c_flush_fifos(base);
         i2c_config_load(base);
+        writel(0xFFFFFFFFu, base + I2C_INT_STATUS);
         g_bus_ready[bus] = 1;
         alive++;
     }
-    pr_info("i2c: %d/%d buses clocked and ready\n", alive, I2C_BUSES);
+    pr_info("i2c: %d/%d buses ready (Packet Mode)\n", alive, I2C_BUSES);
     return alive ? 0 : -1;
 }
 
-static int i2c_wait_xfer(uptr base)
+static int i2c_packet_xfer(uptr base, u8 addr, int is_read, int repeat_start,
+                           u8 *buf, u32 len)
 {
     u64 start = clock_uptime_us();
     u32 spin = 0;
-    while (readl(base + I2C_CNFG) & I2C_CNFG_SEND) {
-        if ((clock_uptime_us() - start) > (u64)I2C_TIMEOUT_US || ++spin > I2C_SPIN_MAX) {
+    u32 hdr2, words, w;
+
+    if (!len || len > 4096u || (!buf && len)) {
+        return -1;
+    }
+
+    i2c_flush_fifos(base);
+    writel(0xFFFFFFFFu, base + I2C_INT_STATUS);
+
+    hdr2 = (((u32)addr & 0x7Fu) << 1) | I2C_HEADER_IE_ENABLE |
+           (is_read ? I2C_HEADER_READ : 0u) |
+           (repeat_start ? I2C_HEADER_REPEAT_START : 0u);
+
+    writel(PACKET_HEADER0_I2C, base + I2C_TX_FIFO);
+    writel(len - 1u, base + I2C_TX_FIFO);
+    writel(hdr2, base + I2C_TX_FIFO);
+
+    words = (len + 3u) / 4u;
+    if (!is_read) {
+        for (w = 0; w < words; w++) {
+            u32 val = 0, b;
+            for (b = 0; b < 4u; b++) {
+                u32 idx = w * 4u + b;
+                if (idx < len) {
+                    val |= ((u32)buf[idx]) << (8u * b);
+                }
+            }
+            while (((readl(base + I2C_FIFO_STATUS) >> 4) & 0xFu) == 0u) {
+                u32 st = readl(base + I2C_INT_STATUS);
+                if (st & (I2C_INT_NO_ACK | I2C_INT_ARB_LOST)) {
+                    writel(0xFFFFFFFFu, base + I2C_INT_STATUS);
+                    i2c_flush_fifos(base);
+                    return -1;
+                }
+                if ((clock_uptime_us() - start) > (u64)I2C_TIMEOUT_US ||
+                    ++spin > I2C_SPIN_MAX) {
+                    i2c_flush_fifos(base);
+                    return -1;
+                }
+            }
+            writel(val, base + I2C_TX_FIFO);
+        }
+    } else {
+        for (w = 0; w < words; w++) {
+            u32 val, b;
+            while ((readl(base + I2C_FIFO_STATUS) & 0xFu) == 0u) {
+                u32 st = readl(base + I2C_INT_STATUS);
+                if (st & (I2C_INT_NO_ACK | I2C_INT_ARB_LOST)) {
+                    writel(0xFFFFFFFFu, base + I2C_INT_STATUS);
+                    i2c_flush_fifos(base);
+                    return -1;
+                }
+                if ((clock_uptime_us() - start) > (u64)I2C_TIMEOUT_US ||
+                    ++spin > I2C_SPIN_MAX) {
+                    i2c_flush_fifos(base);
+                    return -1;
+                }
+            }
+            val = readl(base + I2C_RX_FIFO);
+            for (b = 0; b < 4u; b++) {
+                u32 idx = w * 4u + b;
+                if (idx < len) {
+                    buf[idx] = (u8)(val >> (8u * b));
+                }
+            }
+        }
+    }
+
+    for (;;) {
+        u32 st = readl(base + I2C_INT_STATUS);
+        if (st & (I2C_INT_NO_ACK | I2C_INT_ARB_LOST)) {
+            writel(0xFFFFFFFFu, base + I2C_INT_STATUS);
+            i2c_flush_fifos(base);
+            return -1;
+        }
+        if (st & (I2C_INT_PACKET_XFER_COMPLETE | I2C_INT_ALL_PACKETS_COMPLETE)) {
+            writel(st, base + I2C_INT_STATUS);
+            return 0;
+        }
+        if ((clock_uptime_us() - start) > (u64)I2C_TIMEOUT_US ||
+            ++spin > I2C_SPIN_MAX) {
+            writel(0xFFFFFFFFu, base + I2C_INT_STATUS);
+            i2c_flush_fifos(base);
             return -1;
         }
     }
-    return 0;
 }
 
-static int i2c_xfer_raw(uptr base, u8 addr, int read_op, u32 *word, u32 len)
+int i2c_xfer_buf(int bus, u8 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len)
 {
-    u32 cnfg;
-    if (len < 1 || len > 4) {
+    uptr base;
+    if (bus < 0 || bus >= I2C_BUSES || !g_bus_ready[bus]) {
         return -1;
     }
-    writel(((u32)addr << 1) | (read_op ? 1u : 0u), base + I2C_CMD_ADDR0);
-    if (!read_op) {
-        writel(*word, base + I2C_CMD_DATA1);
+    base = TEGRA_I2C_BASE(bus);
+    if (tx && tx_len && rx && rx_len) {
+        if (i2c_packet_xfer(base, addr, 0, 1, (u8 *)(uptr)tx, tx_len) != 0) {
+            return -1;
+        }
+        return i2c_packet_xfer(base, addr, 1, 0, rx, rx_len);
     }
-    cnfg = I2C_CNFG_NEW_MASTER | (((len - 1u) & 3u) << 1) |
-           (read_op ? I2C_CNFG_READ_MODE : 0u);
-    writel(cnfg, base + I2C_CNFG);
-    i2c_config_load(base);
-    writel(cnfg | I2C_CNFG_SEND, base + I2C_CNFG);
-    if (i2c_wait_xfer(base) != 0) {
-        return -1;
+    if (tx && tx_len) {
+        return i2c_packet_xfer(base, addr, 0, 0, (u8 *)(uptr)tx, tx_len);
     }
-    if (readl(base + I2C_STATUS) & I2C_STATUS_NOACK) {
-        return -1;
+    if (rx && rx_len) {
+        return i2c_packet_xfer(base, addr, 1, 0, rx, rx_len);
     }
-    if (read_op) {
-        *word = readl(base + I2C_CMD_DATA1);
-    }
-    return 0;
+    return -1;
 }
 
 int i2c_write_regs(int bus, u8 addr, u8 reg, const u8 *buf, u32 len)
 {
-    uptr base;
-    u32 data = reg;
-    u32 i;
-    if (bus < 0 || bus >= I2C_BUSES || !g_bus_ready[bus] || len > 3u) {
+    u8 tmp[64];
+    if (len > sizeof(tmp) - 1u) {
         return -1;
     }
-    base = TEGRA_I2C_BASE(bus);
-    for (i = 0; i < len; i++) {
-        data |= ((u32)buf[i]) << (8u * (i + 1u));
+    tmp[0] = reg;
+    if (buf && len) {
+        memcpy(tmp + 1, buf, len);
     }
-    return i2c_xfer_raw(base, addr, 0, &data, len + 1u);
+    return i2c_xfer_buf(bus, addr, tmp, len + 1u, 0, 0);
 }
 
 int i2c_read_regs(int bus, u8 addr, u8 reg, u8 *buf, u32 len)
 {
-    uptr base;
-    u32 data = reg;
-    u32 i;
-    if (bus < 0 || bus >= I2C_BUSES || !g_bus_ready[bus] || !len || len > 4u) {
+    if (!buf || !len) {
         return -1;
     }
-    base = TEGRA_I2C_BASE(bus);
-    if (i2c_xfer_raw(base, addr, 0, &data, 1u) != 0) {
-        return -1;
-    }
-    if (i2c_xfer_raw(base, addr, 1, &data, len) != 0) {
-        return -1;
-    }
-    for (i = 0; i < len; i++) {
-        buf[i] = (u8)(data >> (8u * i));
-    }
-    return 0;
+    return i2c_xfer_buf(bus, addr, &reg, 1u, buf, len);
 }
 
 int i2c_read_reg(int bus, u8 addr, u8 reg, u8 *val)
 {
-    return i2c_read_regs(bus, addr, reg, val, 1);
+    return i2c_read_regs(bus, addr, reg, val, 1u);
 }
 
 int i2c_write_reg(int bus, u8 addr, u8 reg, u8 val)
 {
-    return i2c_write_regs(bus, addr, reg, &val, 1);
+    return i2c_write_regs(bus, addr, reg, &val, 1u);
 }
 
 int i2c_probe(int bus, u8 addr)
 {
     u8 tmp = 0;
-    return i2c_read_reg(bus, addr, 0x00, &tmp);
+    return i2c_xfer_buf(bus, addr, 0, 0, &tmp, 1u);
 }
 
 int i2c_scan(int bus)

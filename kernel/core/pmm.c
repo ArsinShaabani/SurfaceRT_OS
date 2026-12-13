@@ -131,6 +131,12 @@ void pmm_init(const struct srt_bootinfo *bi)
         reserve_range(bi->kernel_phys_base,
                       bi->kernel_phys_base + bi->kernel_size);
     }
+    if (bi->wifi_fw_phys && bi->wifi_fw_size) {
+        reserve_range(bi->wifi_fw_phys, bi->wifi_fw_phys + bi->wifi_fw_size);
+    }
+    if (bi->wifi_cfg_phys && bi->wifi_cfg_size) {
+        reserve_range(bi->wifi_cfg_phys, bi->wifi_cfg_phys + bi->wifi_cfg_size);
+    }
     {
         extern char __kernel_start[], __kernel_end[];
         reserve_range((u64)(uptr)__kernel_start, (u64)(uptr)__kernel_end);

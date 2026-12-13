@@ -55,6 +55,7 @@
 #define TEGRA_CLK_USB3       59
 #define TEGRA_CLK_I2C3       67
 #define TEGRA_CLK_SDMMC3     69
+#define TEGRA_CLK_XUSB_HOST  89
 #define TEGRA_CLK_I2C4       103
 
 static inline int tegra_clk_is_enabled(int id)
@@ -178,23 +179,40 @@ static inline int tegra_i2c_clk_id(int bus)
 #define TEGRA_I2C_BASE(n)    tegra_i2c_base(n)
 #define I2C_CNFG             0x00
 #define I2C_CMD_ADDR0        0x04
-#define I2C_CMD_DATA1        0x08
-#define I2C_CMD_DATA2        0x0C
+#define I2C_CMD_ADDR1        0x08
+#define I2C_CMD_DATA1        0x0C
+#define I2C_CMD_DATA2        0x10
 #define I2C_STATUS           0x1C
 #define I2C_SLCG             0x20
-#define I2C_INTR_MASK        0x3C
-#define I2C_INTR_STATUS      0x40
+#define I2C_TX_FIFO          0x50
+#define I2C_RX_FIFO          0x54
+#define I2C_PACKET_TRANSFER_STATUS 0x58
+#define I2C_FIFO_CONTROL     0x5C
+#define I2C_FIFO_RX_FLUSH    BIT(0)
+#define I2C_FIFO_TX_FLUSH    BIT(1)
+#define I2C_FIFO_STATUS      0x60
+#define I2C_INT_MASK         0x64
+#define I2C_INT_STATUS       0x68
 #define I2C_CLK_DIV          0x6C
 #define I2C_CONFIG_LOAD      0x8C
 #define I2C_MSTR_CONFIG_LOAD BIT(0)
+#define I2C_CNFG_PACKET_MODE_EN BIT(10)
 #define I2C_CNFG_NEW_MASTER  BIT(11)
+#define I2C_CNFG_DEBOUNCE_2  (2u << 12)
 #define I2C_CNFG_SEND        BIT(9)
 #define I2C_CNFG_READ_MODE   BIT(10)
 #define I2C_CNFG_NOACK       BIT(8)
-#define I2C_CNFG_DEBOUNCE    0x00
 #define I2C_STATUS_BUSY      BIT(0)
 #define I2C_STATUS_CMD1_NOACK BIT(4)
 #define I2C_STATUS_NOACK     (BIT(3) | BIT(4))
+#define I2C_INT_ARB_LOST     BIT(2)
+#define I2C_INT_NO_ACK       BIT(3)
+#define I2C_INT_ALL_PACKETS_COMPLETE BIT(6)
+#define I2C_INT_PACKET_XFER_COMPLETE BIT(7)
+#define PACKET_HEADER0_I2C   0x00011010u /* PROTOCOL_I2C(1<<4)|CONT_ID(1<<12)|PKT_ID(1<<16) */
+#define I2C_HEADER_REPEAT_START BIT(16)
+#define I2C_HEADER_IE_ENABLE    BIT(17)
+#define I2C_HEADER_READ         BIT(19)
 #define I2C_CMD_READ         0x01
 #define I2C_CMD_WRITE        0x00
 
@@ -256,6 +274,7 @@ static inline int tegra_i2c_clk_id(int bus)
 
 /* ------------------------------------------------------------------ USB ---- */
 #define TEGRA_USB_BASE(n)    (0x7D000000u + (u32)(n) * 0x4000u)
+#define TEGRA_XUSB_BASE      0x70090000u
 #define TEGRA_USB_CAP_OFFSET 0x100u
 
 /* EHCI operational register offsets (relative to OP base = CAP + caplen) */

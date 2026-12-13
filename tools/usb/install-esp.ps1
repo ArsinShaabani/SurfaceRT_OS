@@ -129,6 +129,10 @@ if (Test-Path (Join-Path $Source "SERVICES")) {
     New-Item -ItemType Directory -Force -Path (Join-Path $espRoot "SERVICES") | Out-Null
     Copy-Item -Force (Join-Path $Source "SERVICES\*") (Join-Path $espRoot "SERVICES")
 }
+if (Test-Path (Join-Path $Source "FIRMWARE")) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $espRoot "FIRMWARE") | Out-Null
+    Copy-Item -Force (Join-Path $Source "FIRMWARE\*") (Join-Path $espRoot "FIRMWARE")
+}
 Write-Host "copied loader, kernel and configuration"
 
 if ($ReplaceBootmgr) {

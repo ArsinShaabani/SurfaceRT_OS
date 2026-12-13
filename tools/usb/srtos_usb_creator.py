@@ -279,13 +279,13 @@ def list_windows_usb_volumes():
 
 
 def format_usb_fat32_windows(disk_number):
-    """Format a removable USB disk as MBR + FAT32 + Active (elevated)."""
+    """Format a removable USB disk as MBR + 512 MiB FAT32 (4K cluster) + Active (elevated)."""
     script = (
         "select disk %d\n"
         "clean\n"
         "convert mbr\n"
-        "create partition primary\n"
-        "format fs=fat32 quick label=SRTOSUSB\n"
+        "create partition primary size=512\n"
+        "format fs=fat32 unit=4096 quick label=SRTOSUSB\n"
         "assign\n"
         "active\n"
         "exit\n" % int(disk_number)

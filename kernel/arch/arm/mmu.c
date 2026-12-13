@@ -135,6 +135,24 @@ int mmu_init(void)
                     }
                 }
             }
+            if (g_bi->wifi_fw_phys >= (u64)TEGRA_RAM_BASE && g_bi->wifi_fw_size) {
+                u64 fend = g_bi->wifi_fw_phys + g_bi->wifi_fw_size;
+                if (fend <= 0x100000000ull) {
+                    map_section_range(g_bi->wifi_fw_phys, fend, MMU_ATTR_NORMAL_WB);
+                    if (fend > max_ram) {
+                        max_ram = fend;
+                    }
+                }
+            }
+            if (g_bi->wifi_cfg_phys >= (u64)TEGRA_RAM_BASE && g_bi->wifi_cfg_size) {
+                u64 cend = g_bi->wifi_cfg_phys + g_bi->wifi_cfg_size;
+                if (cend <= 0x100000000ull) {
+                    map_section_range(g_bi->wifi_cfg_phys, cend, MMU_ATTR_NORMAL_WB);
+                    if (cend > max_ram) {
+                        max_ram = cend;
+                    }
+                }
+            }
         }
     }
 

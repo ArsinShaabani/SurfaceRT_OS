@@ -67,6 +67,12 @@ struct srt_bootinfo {
     struct srt_framebuffer fb;
     char cmdline[SRT_CMDLINE_MAX];
     char loader_version[32];
+    unsigned long long wifi_fw_phys;
+    unsigned int wifi_fw_size;
+    unsigned int wifi_fw_reserved;
+    unsigned long long wifi_cfg_phys;
+    unsigned int wifi_cfg_size;
+    unsigned int wifi_cfg_reserved;
 };
 
 /* loader_flags */

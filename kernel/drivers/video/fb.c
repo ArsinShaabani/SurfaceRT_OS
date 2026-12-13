@@ -120,7 +120,9 @@ static const u8 font5x7[][FONT_W] = {
 
 static inline u32 fb_pack(u32 argb)
 {
-    if (g_fb.format == SRT_FB_BGRX) {
+    /* UEFI GOP PixelBlueGreenRedReserved8BitPerColor (SRT_FB_BGRX) stores
+     * [B, G, R, X] in memory, which on little-endian ARM matches 0x00RRGGBB. */
+    if (g_fb.format == SRT_FB_RGBX) {
         return (argb & 0xFF00FF00u) | ((argb & 0x00FF0000u) >> 16) |
                ((argb & 0x000000FFu) << 16);
     }

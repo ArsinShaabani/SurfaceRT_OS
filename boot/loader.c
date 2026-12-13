@@ -16,7 +16,7 @@
 #include <srtos/bootinfo.h>
 #include <srtos/string.h>
 
-#define LOADER_VERSION "srtos-loader 1.3"
+#define LOADER_VERSION "srtos-loader 1.4"
 #define DEFAULT_KERNEL_BASE 0x82000000ull
 
 static efi_system_table *g_st;
@@ -400,7 +400,7 @@ static int memmap_fill(struct srt_bootinfo *bi)
     bi->mem_region_capacity = SRT_MAX_MEM_REGIONS;
     bi->mem_region_count = 0;
     for (i = 0; (size_t)i < size / descsize &&
-                bi->mem_region_count < (SRT_MAX_MEM_REGIONS - 3u); i++) {
+                bi->mem_region_count < (SRT_MAX_MEM_REGIONS - 5u); i++) {
         efi_memory_descriptor *d = (efi_memory_descriptor *)((char *)map +
                                                            (size_t)i * descsize);
         struct srt_mem_region *r = &bi->mem[bi->mem_region_count];
@@ -649,6 +649,34 @@ static int interactive_menu(struct boot_cfg *cfg, int default_win)
 /* ------------------------------------------------------------------- main ---- */
 typedef void (*kernel_entry_fn)(struct srt_bootinfo *bi, uint32_t magic);
 
+/* --------------------------------------------------- optional RAM blobs --- */
+static void preload_file_to_pages(const char *ascii_path, uint64_t *phys_out,
+                                  unsigned int *size_out)
+{
+    uint16_t u16path[80];
+    size_t len = 0;
+    void *tmp;
+    uint64_t addr = 0;
+
+    utf8_to_ucs2(ascii_path, u16path, 80);
+    tmp = fs_read_all(u16path, &len);
+    if (!tmp || !len) {
+        if (tmp) {
+            g_bs->free_pool(tmp);
+        }
+        return;
+    }
+    if (!EFI_ERROR(g_bs->allocate_pages(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA,
+                                        EFI_SIZE_TO_PAGES(len), &addr))) {
+        memcpy((void *)(uintptr_t)addr, tmp, len);
+        *phys_out = addr;
+        *size_out = (unsigned int)len;
+        log_printf("loader: preloaded %s (%u bytes @ 0x%llx)\n", ascii_path,
+                   (unsigned)len, (unsigned long long)addr);
+    }
+    g_bs->free_pool(tmp);
+}
+
 static void load_and_jump(void)
 {
     struct boot_cfg cfg;
@@ -756,6 +784,24 @@ static void load_and_jump(void)
     }
     strlcpy(bi->loader_version, LOADER_VERSION, sizeof(bi->loader_version));
 
+    if (!strcasecmp(cfg.platform, "tegra30")) {
+        preload_file_to_pages("\\FIRMWARE\\SD8897.BIN", &bi->wifi_fw_phys,
+                              &bi->wifi_fw_size);
+        if (!bi->wifi_fw_phys) {
+            preload_file_to_pages("\\FIRMWARE\\88W8797.BIN", &bi->wifi_fw_phys,
+                                  &bi->wifi_fw_size);
+        }
+    } else {
+        preload_file_to_pages("\\FIRMWARE\\88W8797.BIN", &bi->wifi_fw_phys,
+                              &bi->wifi_fw_size);
+        if (!bi->wifi_fw_phys) {
+            preload_file_to_pages("\\FIRMWARE\\SD8897.BIN", &bi->wifi_fw_phys,
+                                  &bi->wifi_fw_size);
+        }
+    }
+    preload_file_to_pages("\\SRTOS\\WIFI.CFG", &bi->wifi_cfg_phys,
+                          &bi->wifi_cfg_size);
+
     if (memmap_fill(bi) != 0) {
         log_printf("loader: warning: memory map unavailable\n");
     }
@@ -782,6 +828,16 @@ static void load_and_jump(void)
         memmap_add_reserved(bi, g_fb.phys,
                             (uint64_t)g_fb.stride * g_fb.height * 4ull,
                             SRT_MEM_FRAMEBUFFER);
+    }
+    if (bi->wifi_fw_phys && bi->wifi_fw_size) {
+        memmap_add_reserved(bi, bi->wifi_fw_phys,
+                            (uint64_t)EFI_SIZE_TO_PAGES(bi->wifi_fw_size) * EFI_PAGE_SIZE,
+                            SRT_MEM_RESERVED);
+    }
+    if (bi->wifi_cfg_phys && bi->wifi_cfg_size) {
+        memmap_add_reserved(bi, bi->wifi_cfg_phys,
+                            (uint64_t)EFI_SIZE_TO_PAGES(bi->wifi_cfg_size) * EFI_PAGE_SIZE,
+                            SRT_MEM_RESERVED);
     }
     log_printf("loader: %u memory regions, RAM 0x%llx-0x%llx%s\n",
                (unsigned)bi->mem_region_count, (unsigned long long)bi->ram_base,
@@ -848,6 +904,12 @@ static void load_and_jump(void)
             flush_range_for_kernel((uintptr_t)row, 24u * sizeof(uint32_t));
         }
     }
+    if (bi->wifi_fw_phys && bi->wifi_fw_size) {
+        flush_range_for_kernel((uintptr_t)bi->wifi_fw_phys, bi->wifi_fw_size);
+    }
+    if (bi->wifi_cfg_phys && bi->wifi_cfg_size) {
+        flush_range_for_kernel((uintptr_t)bi->wifi_cfg_phys, bi->wifi_cfg_size);
+    }
     flush_range_for_kernel((uintptr_t)bi, sizeof(*bi));
     flush_range_for_kernel(img.load_base, img.span);
     ((kernel_entry_fn)img.entry)(bi, SRT_BOOT_MAGIC);
@@ -866,7 +928,7 @@ efi_status efi_main(efi_handle image_handle, efi_system_table *st)
     g_bs->set_watchdog_timer(0, 0, 0, 0);
 
     log_printf("\n");
-    log_printf("SurfaceRT_OS loader 1.3 (" __DATE__ " " __TIME__ ")\n");
+    log_printf("SurfaceRT_OS loader 1.4 (" __DATE__ " " __TIME__ ")\n");
     log_printf("target: Microsoft Surface 2 (Tegra 4) / Surface RT (Tegra 3)\n");
     log_printf("\n");
 

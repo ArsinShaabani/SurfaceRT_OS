@@ -32,6 +32,7 @@ void wlan_dump(void);
 int  wlan_is_ready(void);
 int  wlan_is_connected(void);
 const char *wlan_connected_ssid(void);
+const char *wlan_last_error(void);
 int  wlan_bss_count(void);
 const struct wlan_bss *wlan_get_bss(int idx);
 

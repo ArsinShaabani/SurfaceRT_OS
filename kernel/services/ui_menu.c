@@ -21,6 +21,7 @@
 #include <srtos/vfs.h>
 #include <srtos/srdp.h>
 #include <srtos/srdp_core.h>
+#include <srtos/input.h>
 #include <srtos/string.h>
 #include <srtos/soc.h>
 
@@ -283,8 +284,8 @@ static void draw_wifi_manager(int do_scan)
                  wdev->mac[3], wdev->mac[4], wdev->mac[5]);
         fb_draw_text(32, y, line, 0x0080F0C0, 0, 2);
     } else {
-        fb_draw_text(32, y, "wlan0     : not registered (check /firmware/sd8897.bin)",
-                     0x00FFC060, 0, 2);
+        snprintf(line, sizeof(line), "wlan0     : offline (%s)", wlan_last_error());
+        fb_draw_text(32, y, line, 0x00FFC060, 0, 2);
     }
     y += 28;
 
@@ -396,7 +397,8 @@ static void handle_select(void)
 
 void ui_menu_thread(void *arg)
 {
-    int prev_up = 0, prev_dn = 0, prev_win = 0;
+    int prev_up = 0, prev_dn = 0, prev_win = 0, prev_touch = 0;
+    struct input_event ev;
     (void)arg;
 
 #ifdef PLATFORM_GPIO_BTN_VOLUP
@@ -456,6 +458,34 @@ void ui_menu_thread(void *arg)
         prev_up = up;
         prev_dn = dn;
         prev_win = win;
-        msleep(60);
+
+        while (input_poll(&ev)) {
+            if (ev.type == INPUT_POINTER_MOVE || ev.type == INPUT_TOUCH) {
+                int down = (ev.code != 0) || (ev.pressed != 0);
+                if (down && !prev_touch) {
+                    if (!g_menu_open) {
+                        g_menu_open = 1;
+                        g_view = 0;
+                        fb_console_set_enabled(0);
+                        draw_main_menu();
+                    } else if (g_view == 0) {
+                        int i;
+                        for (i = 0; i < MENU_ITEMS; i++) {
+                            u32 y0 = 96u + (u32)i * 54u;
+                            if (ev.y >= y0 && ev.y <= y0 + 48u) {
+                                g_sel = i;
+                                handle_select();
+                                break;
+                            }
+                        }
+                    } else {
+                        g_view = 0;
+                        draw_main_menu();
+                    }
+                }
+                prev_touch = down;
+            }
+        }
+        msleep(40);
     }
 }

@@ -435,6 +435,17 @@ struct wlan_state {
 
 static struct wlan_state W;
 static u8 g_sdio_xfer[2048] __aligned(32);
+static char g_last_err[96] = "not probed";
+
+static void set_wlan_err(const char *msg)
+{
+    strlcpy(g_last_err, msg ? msg : "error", sizeof(g_last_err));
+}
+
+const char *wlan_last_error(void)
+{
+    return g_last_err;
+}
 
 static int fn1_rd(u32 reg, u8 *v) { return sdio_readb(SDIO_HOST_INDEX, 1u, reg, v); }
 static int fn1_wr(u32 reg, u8 v)  { return sdio_writeb(SDIO_HOST_INDEX, 1u, reg, v); }
@@ -513,9 +524,19 @@ static int load_fw_file(u8 *buf, u32 max_sz, u32 *out_sz, const char **used_path
         "/firmware/88w8797.bin",
         "/firmware/sd8797_uapsta.bin",
     };
+    const struct srt_bootinfo *bi = bootinfo();
     const char *const *paths = W.is_8897 ? paths_8897 : paths_87xx;
     unsigned count = W.is_8897 ? ARRAY_SIZE(paths_8897) : ARRAY_SIZE(paths_87xx);
     unsigned i;
+
+    if (bi && bi->wifi_fw_phys && bi->wifi_fw_size > 16384u &&
+        bi->wifi_fw_size <= max_sz) {
+        memcpy(buf, (const void *)(uptr)bi->wifi_fw_phys, bi->wifi_fw_size);
+        *out_sz = bi->wifi_fw_size;
+        *used_path = "ram:/firmware/wifi.bin";
+        return 0;
+    }
+
     for (i = 0; i < count; i++) {
         u32 sz = 0;
         if (vfs_read_file(paths[i], buf, max_sz, &sz) == 0 && sz > 16384u) {
@@ -545,6 +566,7 @@ static int prog_firmware_w_helper(void)
     }
     if (load_fw_file(fw, FW_MAX_SIZE, &fw_len, &path) != 0) {
         pmm_free_pages(fw, FW_MAX_SIZE / PAGE_SIZE);
+        set_wlan_err("missing /firmware/88w8797.bin");
         pr_warn("wlan: missing firmware blob (run tools/fetch_wifi_firmware.py and re-build USB/ESP)\n");
         return -1;
     }
@@ -556,6 +578,7 @@ static int prog_firmware_w_helper(void)
         u32 txlen, blocks;
 
         if (poll_card_status(0x09u, 500u) != 0) {
+            set_wlan_err("FW chunk poll timeout");
             pr_err("wlan: FW poll timeout @ %u\n", offset);
             pmm_free_pages(fw, FW_MAX_SIZE / PAGE_SIZE);
             return -1;
@@ -604,6 +627,7 @@ static int prog_firmware_w_helper(void)
         }
         mdelay(50);
     }
+    set_wlan_err("FW ready magic timeout");
     pr_warn("wlan: firmware downloaded (%u bytes) but ready magic=0x%04x\n",
             offset, read_fw_status());
     return -1;
@@ -837,9 +861,14 @@ static void try_auto_connect(void)
 {
     char cfg[160], ssid[33], pass[65];
     u32 len = 0;
+    const struct srt_bootinfo *bi = bootinfo();
     const char *p;
 
-    if (vfs_read_file("/srtos/wifi.cfg", cfg, sizeof(cfg) - 1, &len) != 0 || !len) {
+    if (bi && bi->wifi_cfg_phys && bi->wifi_cfg_size &&
+        bi->wifi_cfg_size < sizeof(cfg)) {
+        memcpy(cfg, (const void *)(uptr)bi->wifi_cfg_phys, bi->wifi_cfg_size);
+        len = bi->wifi_cfg_size;
+    } else if (vfs_read_file("/srtos/wifi.cfg", cfg, sizeof(cfg) - 1, &len) != 0 || !len) {
         return;
     }
     cfg[len] = 0;
@@ -905,35 +934,73 @@ static void probe_sdio_chip_id(void)
 
 int wlan_init(void)
 {
-    u32 resp[4], rlen = 0;
+    u32 resp[4], rlen = 0, ocr = 0, want_ocr;
     u8 v = 0, hw_rsp[128];
+    int tries, fn_ready = 0;
 
     memset(&W, 0, sizeof(W));
     W.reg = &reg_sd87xx;
+    set_wlan_err("probing sdmmc");
     pr_info("wlan: probing %s on sdmmc%d (SDIO)\n", PLATFORM_WIFI_NAME,
             SDIO_HOST_INDEX);
 
-    if (sdio_cmd(SDIO_HOST_INDEX, 5, 0x00300000u, 0, resp) != 0 ||
-        !(resp[0] & 0x80000000u)) {
-        pr_info("wlan: no SDIO card on sdmmc%d (power-seq or reset inactive)\n",
-                SDIO_HOST_INDEX);
+    if (sdio_cmd(SDIO_HOST_INDEX, 5, 0, 0, resp) != 0) {
+        /* Try SDIO CCCR soft-reset and retry CMD5(0). */
+        (void)sdio_writeb(SDIO_HOST_INDEX, 0u, 0x06u, 0x08u);
+        mdelay(10);
+        if (sdio_cmd(SDIO_HOST_INDEX, 5, 0, 0, resp) != 0) {
+            set_wlan_err("SDIO CMD5(0) no response");
+            pr_warn("wlan: SDIO CMD5(0) failed on sdmmc%d\n", SDIO_HOST_INDEX);
+            return -1;
+        }
+    }
+    ocr = resp[0];
+    pr_info("wlan: SDIO CMD5(0) ocr=0x%08x\n", ocr);
+    want_ocr = (ocr & 0x00FF8000u) ? (ocr & 0x00FF8000u) : 0x00300000u;
+
+    for (tries = 0; tries < 40; tries++) {
+        if (sdio_cmd(SDIO_HOST_INDEX, 5, want_ocr, 0, resp) == 0 &&
+            (resp[0] & 0x80000000u)) {
+            break;
+        }
+        mdelay(10);
+    }
+    if (!(resp[0] & 0x80000000u)) {
+        set_wlan_err("SDIO OCR not ready");
+        pr_warn("wlan: SDIO card OCR ready timeout (resp=0x%08x)\n", resp[0]);
         return -1;
     }
+
     W.present = 1;
     if (sdio_cmd(SDIO_HOST_INDEX, 3, 0, 0, resp) != 0) {
+        set_wlan_err("SDIO CMD3 RCA failed");
+        pr_warn("wlan: SDIO CMD3 failed\n");
         return -1;
     }
     W.rca = (u16)(resp[0] >> 16);
     if (sdio_cmd(SDIO_HOST_INDEX, 7, (u32)W.rca << 16, 0, resp) != 0) {
+        set_wlan_err("SDIO CMD7 select failed");
+        pr_warn("wlan: SDIO CMD7 failed (rca=0x%04x)\n", W.rca);
         return -1;
     }
 
     (void)sdio_readb(SDIO_HOST_INDEX, 0u, 0x00u, &W.cccr_rev);
     probe_sdio_chip_id();
-    /* Enable SDIO Function 1, wait ready, set 4-bit bus width & 256B blksize */
+
+    /* Enable SDIO Function 1 and wait for IO_RDY (CCCR 0x03 bit 1). */
     (void)sdio_writeb(SDIO_HOST_INDEX, 0u, 0x02u, 0x02u);
-    mdelay(10);
-    (void)sdio_readb(SDIO_HOST_INDEX, 0u, 0x03u, &v);
+    for (tries = 0; tries < 50; tries++) {
+        if (sdio_readb(SDIO_HOST_INDEX, 0u, 0x03u, &v) == 0 && (v & 0x02u)) {
+            fn_ready = 1;
+            break;
+        }
+        mdelay(10);
+    }
+    if (!fn_ready) {
+        set_wlan_err("SDIO Fn1 IOR timeout");
+        pr_warn("wlan: SDIO Fn1 I/O ready timeout\n");
+        return -1;
+    }
     if (sdio_readb(SDIO_HOST_INDEX, 0u, 0x07u, &v) == 0) {
         (void)sdio_writeb(SDIO_HOST_INDEX, 0u, 0x07u, (u8)((v & ~3u) | 2u));
         (void)sdio_set_bus_width(SDIO_HOST_INDEX, 4);
@@ -942,7 +1009,12 @@ int wlan_init(void)
     (void)sdio_writeb(SDIO_HOST_INDEX, 0u, 0x111u, (u8)(SDIO_BLOCK_SZ >> 8));
     (void)sdio_set_clock(SDIO_HOST_INDEX, 25000000u);
 
-    if (init_sdio_ioport() != 0 || prog_firmware_w_helper() != 0) {
+    if (init_sdio_ioport() != 0) {
+        set_wlan_err("SDIO ioport init failed");
+        pr_warn("wlan: init_sdio_ioport failed\n");
+        return -1;
+    }
+    if (prog_firmware_w_helper() != 0) {
         return -1;
     }
 
@@ -961,6 +1033,7 @@ int wlan_init(void)
     }
     (void)fn1_wr(W.reg->int_mask, 0xFFu);
     W.fw_ready = 1;
+    set_wlan_err("ok");
 
     strlcpy(W.nd.name, "wlan0", sizeof(W.nd.name));
     memcpy(W.nd.mac, W.mac, 6);

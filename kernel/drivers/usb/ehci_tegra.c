@@ -463,39 +463,129 @@ static void usb_kbd_thread(void *arg)
     }
 }
 
+static int usb_hotplug_enumerate(void)
+{
+    int usb_net_init(void);
+    if (!g_usb_ready) {
+        return -1;
+    }
+    if (usb_enumerate_port(0) != 0) {
+        return -1;
+    }
+    if (g_kbd_addr > 0) {
+        static int g_kbd_spawned;
+        if (!g_kbd_spawned) {
+            g_kbd_spawned = 1;
+            thread_create("usbkbd", usb_kbd_thread, 0, 4096);
+        }
+    }
+    if (g_net_info.present) {
+        (void)usb_net_init();
+    }
+    return 0;
+}
+
+static void usb_poll_thread(void *arg)
+{
+    int was_conn = (usb_rd(EHCI_PORTSC(0)) & EHCI_PORTSC_CONN) ? 1 : 0;
+    (void)arg;
+    for (;;) {
+        msleep(500);
+        if (!g_usb_ready) {
+            continue;
+        }
+        {
+            u32 sc = usb_rd(EHCI_PORTSC(0));
+            int now_conn = (sc & EHCI_PORTSC_CONN) ? 1 : 0;
+            if (now_conn && !was_conn) {
+                pr_info("usb: hotplug connect (portsc=0x%08x)\n", sc);
+                mdelay(50);
+                (void)usb_hotplug_enumerate();
+            } else if (!now_conn && was_conn) {
+                pr_info("usb: device disconnected\n");
+                g_kbd_addr = -1;
+            }
+            was_conn = now_conn;
+        }
+    }
+}
+
 int usb_init(void)
 {
+    static const struct {
+        int id;
+        int idx;
+        int clk;
+    } cands[3] = {
+        { 3, 2, TEGRA_CLK_USB3 },
+        { 2, 1, TEGRA_CLK_USB2 },
+        { 1, 0, TEGRA_CLK_USB1 },
+    };
+    int i, first_ok = -1, conn_ok = -1;
+
 #ifdef PLATFORM_GPIO_USB3_VBUS
     gpio_direction_output(PLATFORM_GPIO_USB3_VBUS, 1);
 #endif
-    /* Surface 2 external USB-A port may sit on USB1 or USB3; probe USB1 first,
-     * then USB3 if clocked. */
-    if (tegra_dev_accessible(TEGRA_CLK_USB1)) {
-        g_cap_base = TEGRA_USB_BASE(0) + TEGRA_USB_CAP_OFFSET;
-    } else if (tegra_dev_accessible(TEGRA_CLK_USB3)) {
-        g_cap_base = TEGRA_USB_BASE(2) + TEGRA_USB_CAP_OFFSET;
-    } else {
+    if (tegra_dev_accessible(TEGRA_CLK_XUSB_HOST)) {
+        pr_info("usb: Tegra XUSB xHCI clocked @ 0x%08x (portsc=0x%08x)\n",
+                TEGRA_XUSB_BASE, readl(TEGRA_XUSB_BASE + 0x420u));
+    }
+
+    for (i = 0; i < 3; i++) {
+        uptr cap;
+        u32 sc;
+        if (!tegra_dev_accessible(cands[i].clk)) {
+            continue;
+        }
+        cap = TEGRA_USB_BASE(cands[i].idx) + TEGRA_USB_CAP_OFFSET;
+        g_cap_base = cap;
+        if (usb_controller_reset() != 0) {
+            continue;
+        }
+        usb_port_power(0);
+        sc = usb_rd(EHCI_PORTSC(0));
+        pr_info("usb: EHCI USB%d @ 0x%08x portsc=0x%08x (%s)\n",
+                cands[i].id, (u32)TEGRA_USB_BASE(cands[i].idx), sc,
+                (sc & EHCI_PORTSC_CONN) ? "connected" : "empty");
+        if (first_ok < 0) {
+            first_ok = i;
+        }
+        if ((sc & EHCI_PORTSC_CONN) && conn_ok < 0) {
+            conn_ok = i;
+            break;
+        }
+    }
+
+    i = (conn_ok >= 0) ? conn_ok : first_ok;
+    if (i < 0) {
         pr_info("usb: EHCI controllers unclocked\n");
         return -1;
     }
 
+    g_cap_base = TEGRA_USB_BASE(cands[i].idx) + TEGRA_USB_CAP_OFFSET;
     if (usb_controller_reset() != 0 || usb_build_lists() != 0) {
-        pr_warn("usb: EHCI controller reset/init failed\n");
+        pr_warn("usb: EHCI USB%d init failed\n", cands[i].id);
         return -1;
     }
     g_usb_ready = 1;
+    usb_port_power(0);
     (void)usb_enumerate_port(0);
-    pr_info("usb: EHCI host ready @ 0x%08x\n", (u32)(g_cap_base - TEGRA_USB_CAP_OFFSET));
+    pr_info("usb: EHCI USB%d ready @ 0x%08x\n", cands[i].id,
+            (u32)(g_cap_base - TEGRA_USB_CAP_OFFSET));
     return 0;
 }
 
 void usb_start_threads(void)
 {
-    static int g_kbd_started;
-    if (!g_kbd_started && g_usb_ready && g_kbd_addr > 0) {
-        g_kbd_started = 1;
+    static int g_started;
+    if (g_started || !g_usb_ready) {
+        return;
+    }
+    g_started = 1;
+    if (g_kbd_addr > 0) {
         thread_create("usbkbd", usb_kbd_thread, 0, 4096);
     }
+    thread_create("usbpoll", usb_poll_thread, 0, 4096);
 }
 
 int usb_control_xfer(int addr, int mps, u8 request_type, u8 request,

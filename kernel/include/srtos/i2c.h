@@ -5,6 +5,7 @@
 #include <srtos/types.h>
 
 int i2c_init(void);
+int i2c_xfer_buf(int bus, u8 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len);
 int i2c_read_regs(int bus, u8 addr, u8 reg, u8 *buf, u32 len);
 int i2c_write_regs(int bus, u8 addr, u8 reg, const u8 *buf, u32 len);
 int i2c_read_reg(int bus, u8 addr, u8 reg, u8 *val);

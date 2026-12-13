@@ -31,6 +31,7 @@ int dc_init(void);
 int sdmmc_init(void);
 int usb_init(void);
 int input_init(void);
+int touch_init(void);
 int wlan_init(void);
 int thermal_init(void);
 int fuse_init(void);
@@ -88,6 +89,7 @@ static int probe_display(struct driver *d)
 
 static int probe_usb(struct driver *d) { (void)d; return usb_init(); }
 static int probe_input(struct driver *d) { (void)d; return input_init(); }
+static int probe_touch(struct driver *d) { (void)d; return touch_init(); }
 static int probe_net(struct driver *d) { (void)d; net_init(); return 0; }
 
 static struct driver board_drivers[] = {
@@ -100,6 +102,7 @@ static struct driver board_drivers[] = {
     { .name = "tegra-dc", .cls = DRV_DISPLAY, .probe = probe_display },
     { .name = "ehci", .cls = DRV_USB, .probe = probe_usb },
     { .name = "input-core", .cls = DRV_INPUT, .probe = probe_input },
+    { .name = "touch-hid-i2c", .cls = DRV_INPUT, .probe = probe_touch },
     { .name = "net-core", .cls = DRV_NET, .probe = probe_net },
 };
 
@@ -137,11 +140,13 @@ void platform_mount_root(void)
 void platform_post_mount_init(void)
 {
     void usb_start_threads(void);
+    void touch_start_thread(void);
     int usb_net_init(void);
     /* Called after root FAT32 is mounted and scheduler is initialized, so
-     * usbkbd can spawn safely, wlan0 can load /firmware/88w8797.bin + /srtos/wifi.cfg,
-     * and usb0 can register backup CDC-ECM / RNDIS USB tethering. */
+     * usbkbd/touch0 can spawn safely, wlan0 can load /firmware/88w8797.bin +
+     * /srtos/wifi.cfg, and usb0 can register backup CDC-ECM / RNDIS USB tethering. */
     usb_start_threads();
+    touch_start_thread();
     (void)wlan_init();
     (void)usb_net_init();
 }
