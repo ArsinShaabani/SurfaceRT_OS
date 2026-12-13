@@ -158,7 +158,9 @@ def emit_usb_package(out_dir, platform, image_path):
     pkg.mkdir(parents=True, exist_ok=True)
     shutil.copy2(image_path, pkg / "srtos-usb.img")
     for name in ("flash-windows.ps1", "flash-linux.sh", "device-check.ps1",
-                 "install-esp.ps1", "verify_stick.py", "srtos_usb_creator.py"):
+                 "install-esp.ps1", "install-dualboot.cmd",
+                 "restore-windows-boot.cmd", "verify_stick.py",
+                 "srtos_usb_creator.py"):
         shutil.copy2(ROOT / "tools" / "usb" / name, pkg / name)
     if (ROOT / "tools" / "fetch_wifi_firmware.py").exists():
         shutil.copy2(ROOT / "tools" / "fetch_wifi_firmware.py",

@@ -242,7 +242,8 @@ def extract_esp_to_dir(esp_path, dest_dir, disk_img_path=None, usb_img_path=None
         out_disk.write_bytes(embedded_disk)
         copied.append("INSTALL/SRTOS-DISK.IMG")
 
-    for helper in ("device-check.ps1", "install-esp.ps1"):
+    for helper in ("device-check.ps1", "install-esp.ps1",
+                   "install-dualboot.cmd", "restore-windows-boot.cmd"):
         src = HERE / helper
         if src.exists():
             shutil.copy2(src, dest / helper)

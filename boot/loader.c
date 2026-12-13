@@ -16,7 +16,7 @@
 #include <srtos/bootinfo.h>
 #include <srtos/string.h>
 
-#define LOADER_VERSION "srtos-loader 1.4"
+#define LOADER_VERSION "srtos-loader 1.5"
 #define DEFAULT_KERNEL_BASE 0x82000000ull
 
 static efi_system_table *g_st;
@@ -184,6 +184,18 @@ static size_t utf8_to_ucs2(const char *in, uint16_t *out, size_t cap)
     }
     out[n] = 0;
     return n;
+}
+
+static int fs_exists(const char *ascii_path)
+{
+    uint16_t u16path[80];
+    efi_file *f = 0;
+    utf8_to_ucs2(ascii_path, u16path, 80);
+    if (EFI_ERROR(fs_open(u16path, &f)) || !f) {
+        return 0;
+    }
+    f->close(f);
+    return 1;
 }
 
 /* --------------------------------------------------------------------- GOP --- */
@@ -590,8 +602,46 @@ static int interactive_menu(struct boot_cfg *cfg, int default_win)
     int pressed = 0;
     int drained = 0;
     int fallback = default_win ? 3 : (cfg->safe_mode ? 2 : 1);
+    int has_win_backup = fs_exists("\\EFI\\Microsoft\\Boot\\bootmgfw-windows.efi");
 
-    /* Fast boot: skip UEFI Stall() completely when timeout=0. */
+    if (has_win_backup) {
+        unsigned db_wait = wait_ms ? wait_ms : 3000u;
+        while (drained++ < 32 && poll_key(&k)) {
+        }
+        log_printf("\nDual-Boot (Internal eMMC):\n");
+        log_printf("  [Vol-Up   / 1] SurfaceRT_OS (Normal)\n");
+        log_printf("  [           2] SurfaceRT_OS (Safe Mode)\n");
+        log_printf("  [Vol-Down / 3] Windows RT 8.1\n");
+        log_printf("Auto-booting %s in %us (press key or Vol-Up/Down)...\n",
+                   default_win ? "Windows RT" : "SurfaceRT_OS",
+                   (unsigned)((db_wait + 999u) / 1000u));
+        while (elapsed < db_wait) {
+            if (poll_key(&k)) {
+                if (k.unicode_char == '1' || k.unicode_char == 's' ||
+                    k.unicode_char == 'S' || k.scan_code == 0x01u) {
+                    log_printf("loader: selected SurfaceRT_OS (Normal)\n");
+                    return 1;
+                }
+                if (k.unicode_char == '2') {
+                    log_printf("loader: selected SurfaceRT_OS (Safe Mode)\n");
+                    return 2;
+                }
+                if (k.unicode_char == '3' || k.unicode_char == 'w' ||
+                    k.unicode_char == 'W' || k.scan_code == 0x02u) {
+                    log_printf("loader: selected Windows RT 8.1\n");
+                    return 3;
+                }
+                if (k.unicode_char == '\r' || k.unicode_char == '\n') {
+                    return fallback;
+                }
+            }
+            delay_ms(25);
+            elapsed += 25;
+        }
+        return fallback;
+    }
+
+    /* Fast USB boot: skip UEFI Stall() completely when timeout=0. */
     if (wait_ms == 0u) {
         return fallback;
     }
@@ -928,7 +978,7 @@ efi_status efi_main(efi_handle image_handle, efi_system_table *st)
     g_bs->set_watchdog_timer(0, 0, 0, 0);
 
     log_printf("\n");
-    log_printf("SurfaceRT_OS loader 1.4 (" __DATE__ " " __TIME__ ")\n");
+    log_printf("SurfaceRT_OS loader 1.5 (" __DATE__ " " __TIME__ ")\n");
     log_printf("target: Microsoft Surface 2 (Tegra 4) / Surface RT (Tegra 3)\n");
     log_printf("\n");
 
