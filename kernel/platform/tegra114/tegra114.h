@@ -1,7 +1,7 @@
 /*
  * NVIDIA Tegra 4 (T114) - Microsoft Surface 2 ("Surface RT 2", 2013).
  *
- * Board wiring verified against tegra114-microsoft-surface-2.dts:
+ * Board wiring verified against tegra114-microsoft-surface-2.dts & factory BMR INFs:
  *   PMIC       TI TPS65913 (Palmas) on I2C-4 @ 0x58
  *   Charger    TI TPS65090 on I2C-4 @ 0x48
  *   Temp       ON Semi NCT1008 on I2C-2 @ 0x4C
@@ -9,9 +9,10 @@
  *   Cover      HID-over-I2C on I2C-0 (detect GPIO 0x90)
  *   eMMC       SDMMC4 (0x78000600, 8-bit)
  *   microSD    SDMMC3 (0x78000400, 4-bit, CD GPIO 0xAA)
- *   Wi-Fi      Marvell 88W8897 on SDMMC1 (0x78000000, SDIO)
+ *   Wi-Fi      Marvell 88W8797 (SD\VID_02DF&PID_9129) on SDMMC1 (0x78000000)
+ *   USB        NVIDIA EHCI (NVDA0103/0203) & Tegra XUSB xHCI (NVDA0214)
  *   Backlight  PWM0 (0x7000A000), enable GPIO 0xE2
- *   Buttons    Power 0xA8, Win 0x45, VolDown 0x89, VolUp 0x8A, Hall 0x8C
+ *   Buttons    Power 0xA8, Win 0x45 (MSHW0101), VolDown 0x89, VolUp 0x8A, Hall 0x8C
  */
 #ifndef SRTOS_TEGRA114_H
 #define SRTOS_TEGRA114_H
@@ -43,7 +44,7 @@
 #define PLATFORM_SDMMC_EMMC      4
 #define PLATFORM_SDMMC_SD        3
 #define PLATFORM_SDMMC_WIFI      1
-#define PLATFORM_WIFI_NAME       "Marvell 88W8897"
+#define PLATFORM_WIFI_NAME       "Marvell 88W8797 (02DF:9129)"
 #define PLATFORM_PANEL_HINT      "1920x1080"
 
 #define PLATFORM_TEMP_I2C_BUS    2

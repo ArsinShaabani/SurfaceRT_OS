@@ -606,6 +606,28 @@ static void test_wifi_and_rndis(void)
     CHECK_EQ(rndis_decap_packet(buf, n, &out_eth, &out_len), 0);
     CHECK_EQ(out_len, sizeof(eth));
     CHECK_EQ(memcmp(out_eth, eth, sizeof(eth)), 0);
+
+    /* SDIO CIS CISTPL_MANFID parsing (02DF:9129 = 88W8797, 02DF:912D = 88W8897) */
+    {
+        static const u8 cis_8797[] = {
+            0x21, 0x02, 0x0C, 0x00,             /* CISTPL_FUNCID (SDIO=0x0C) */
+            0x20, 0x04, 0xDF, 0x02, 0x29, 0x91, /* CISTPL_MANFID */
+            0xFF
+        };
+        static const u8 cis_8897[] = {
+            0x00, 0x20, 0x04, 0xDF, 0x02, 0x2D, 0x91, 0xFF
+        };
+        static const u8 cis_bad[] = { 0x21, 0x02, 0x0C, 0xFF };
+        u16 vid = 0, pid = 0;
+
+        CHECK_EQ(mwifiex_parse_cis_manfid(cis_8797, sizeof(cis_8797), &vid, &pid), 0);
+        CHECK_EQ(vid, 0x02DFu);
+        CHECK_EQ(pid, 0x9129u);
+        CHECK_EQ(mwifiex_parse_cis_manfid(cis_8897, sizeof(cis_8897), &vid, &pid), 0);
+        CHECK_EQ(vid, 0x02DFu);
+        CHECK_EQ(pid, 0x912Du);
+        CHECK_EQ(mwifiex_parse_cis_manfid(cis_bad, sizeof(cis_bad), &vid, &pid), -1);
+    }
 }
 
 int main(int argc, char **argv)

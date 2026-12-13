@@ -25,7 +25,7 @@ tell them apart and exactly what differs in the kernel.
 | Bootable USB image (GPT + FAT32 ESP + installer partition) | **works** | `dist/srtos-usb.img`, verified by the Python tests |
 | Install to internal eMMC | **implemented**, needs a device | `installer_run()` + `install` shell command |
 | Tegra 3 / Tegra 4 drivers (UART, GPIO, I2C, PMIC Palmas/TPS65090/MAX77663, SDHCI, DC simplefb + PWM0, EHCI, SDIO) | **written against the TRM + Surface 2 DTS**, compiled cleanly, not yet validated on physical hardware | see `docs/DRIVERS.md` |
-| Wi-Fi (Marvell 88W8897 / 88W8797) | **mwifiex SDIO protocol + FW upload + HostCmd scan/WPA2-PSK/assoc + TxPD/RxPD (`wlan0`) + `tools/fetch_wifi_firmware.py`**; protocol/codecs verified on host, live RF needs tablet hardware | `kernel/drivers/net/wlan_88w8797.c` |
+| Wi-Fi (Marvell 88W8797 / 88W8897) | **mwifiex SDIO protocol + CIS `02DF:9129`/`912D` auto-detect + FW upload + HostCmd scan/WPA2-PSK/assoc + TxPD/RxPD (`wlan0`) + `tools/fetch_wifi_firmware.py`**; protocol/codecs verified on host, live RF needs tablet hardware | `kernel/drivers/net/wlan_88w8797.c` |
 | Backup USB Net (RNDIS + CDC-ECM) | **`usb0` zero-firmware phone USB tethering & USB-Ethernet**; RNDIS codecs verified on host, live EHCI bulk needs hardware | `kernel/drivers/net/usb_net.c` |
 | On-Screen Control Center + Hardware Button UI | **host-compiled & unit-tested** (`ui_menu` + Wi-Fi manager + `dmesg` + `selftest`) | `kernel/services/ui_menu.c` |
 | Interactive Surface 2 Simulator GUI | **live Tkinter Surface 2 bezel + Wi-Fi + SRDP/1 UDP stream + serial shell** | `sim/srtos_emu.py`, `run-sim.cmd` |

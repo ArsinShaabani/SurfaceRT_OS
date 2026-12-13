@@ -21,12 +21,12 @@ DEFAULT_OUT = ROOT / ".firmware"
 
 SOURCES = {
     "tegra114": {
-        "dest": "sd8897.bin",
-        "chip": "Marvell 88W8897 (Surface 2)",
-        "min_bytes": 400_000,
+        "dest": "88w8797.bin",
+        "chip": "Marvell 88W8797 (Surface 2 SD\\VID_02DF&PID_9129)",
+        "min_bytes": 300_000,
         "urls": [
-            "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/mrvl/sd8897_uapsta.bin",
-            "https://raw.githubusercontent.com/RPi-Distro/firmware-nonfree/bookworm/mrvl/sd8897_uapsta.bin",
+            "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/mrvl/sd8797_uapsta.bin",
+            "https://raw.githubusercontent.com/RPi-Distro/firmware-nonfree/bookworm/mrvl/sd8797_uapsta.bin",
         ],
     },
     "tegra30": {
@@ -36,6 +36,15 @@ SOURCES = {
         "urls": [
             "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/mrvl/sd8797_uapsta.bin",
             "https://raw.githubusercontent.com/RPi-Distro/firmware-nonfree/bookworm/mrvl/sd8797_uapsta.bin",
+        ],
+    },
+    "sd8897": {
+        "dest": "sd8897.bin",
+        "chip": "Marvell 88W8897 (optional SDIO 02DF:912D)",
+        "min_bytes": 400_000,
+        "urls": [
+            "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/mrvl/sd8897_uapsta.bin",
+            "https://raw.githubusercontent.com/RPi-Distro/firmware-nonfree/bookworm/mrvl/sd8897_uapsta.bin",
         ],
     },
 }
@@ -98,13 +107,13 @@ def download_blob(pid, out_dir):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Fetch Marvell Wi-Fi firmware blobs")
     ap.add_argument("--platform", default="tegra114",
-                    choices=["tegra114", "tegra30", "all"])
+                    choices=["tegra114", "tegra30", "sd8897", "all"])
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT))
     ap.add_argument("--check", action="store_true",
                     help="only check cached firmware files without downloading")
     args = ap.parse_args(argv)
 
-    targets = ["tegra114", "tegra30"] if args.platform == "all" else [args.platform]
+    targets = ["tegra114", "tegra30", "sd8897"] if args.platform == "all" else [args.platform]
     if args.check:
         cached = check_dir(args.out_dir)
         for pid in targets:

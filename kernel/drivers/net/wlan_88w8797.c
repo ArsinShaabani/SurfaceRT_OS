@@ -324,6 +324,37 @@ int mwifiex_decap_rxpd(const u8 *in, u32 in_len, const u8 **eth_out,
     return 0;
 }
 
+int mwifiex_parse_cis_manfid(const u8 *cis, u32 cis_len, u16 *vid_out,
+                             u16 *pid_out)
+{
+    u32 pos = 0;
+
+    if (!cis || cis_len < 2u) {
+        return -1;
+    }
+    while (pos < cis_len) {
+        u8 code = cis[pos++];
+        u8 len;
+        if (code == 0x00u) {
+            continue; /* CISTPL_NULL */
+        }
+        if (code == 0xFFu || pos >= cis_len) {
+            break;    /* CISTPL_END */
+        }
+        len = cis[pos++];
+        if (pos + len > cis_len) {
+            break;
+        }
+        if (code == 0x20u && len >= 4u) { /* CISTPL_MANFID */
+            if (vid_out) *vid_out = get_le16(cis + pos);
+            if (pid_out) *pid_out = get_le16(cis + pos + 2u);
+            return 0;
+        }
+        pos += len;
+    }
+    return -1;
+}
+
 /* ------------------------------------------- Hardware SDIO / FW driver --- */
 #ifndef SRTOS_HOST
 #include <srtos/soc.h>
@@ -356,7 +387,6 @@ struct mwifiex_reg_map {
     u8 max_ports;
 };
 
-#if defined(SRTOS_SOC_TEGRA114)
 static const struct mwifiex_reg_map reg_sd8897 = {
     .base0 = 0x60, .base1 = 0x61,
     .status0 = 0xC0, .status1 = 0xC1,
@@ -370,7 +400,7 @@ static const struct mwifiex_reg_map reg_sd8897 = {
     .cmd_rd_len0 = 0xB4, .cmd_cfg0 = 0xB8, .cmd_cfg1 = 0xB9,
     .new_mode = 1, .max_ports = 32
 };
-#else
+
 static const struct mwifiex_reg_map reg_sd87xx = {
     .base0 = 0x40, .base1 = 0x41,
     .status0 = 0x60, .status1 = 0x61,
@@ -382,12 +412,14 @@ static const struct mwifiex_reg_map reg_sd87xx = {
     .card_misc = 0x6C,
     .new_mode = 0, .max_ports = 16
 };
-#endif
 
 struct wlan_state {
     int present;
     int fw_ready;
     int connected;
+    int is_8897;
+    u16 sdio_vid;
+    u16 sdio_pid;
     u16 rca;
     u8 cccr_rev;
     u32 ioport;
@@ -469,19 +501,22 @@ static int init_sdio_ioport(void)
 
 static int load_fw_file(u8 *buf, u32 max_sz, u32 *out_sz, const char **used_path)
 {
-    static const char *const paths[] = {
-#if defined(SRTOS_SOC_TEGRA114)
-        "/firmware/sd8897.bin",
-        "/firmware/sd8897_uapsta.bin",
-        "/firmware/88w8797.bin",
-#else
+    static const char *const paths_87xx[] = {
         "/firmware/88w8797.bin",
         "/firmware/sd8797_uapsta.bin",
         "/firmware/sd8897.bin",
-#endif
+        "/firmware/sd8897_uapsta.bin",
     };
+    static const char *const paths_8897[] = {
+        "/firmware/sd8897.bin",
+        "/firmware/sd8897_uapsta.bin",
+        "/firmware/88w8797.bin",
+        "/firmware/sd8797_uapsta.bin",
+    };
+    const char *const *paths = W.is_8897 ? paths_8897 : paths_87xx;
+    unsigned count = W.is_8897 ? ARRAY_SIZE(paths_8897) : ARRAY_SIZE(paths_87xx);
     unsigned i;
-    for (i = 0; i < ARRAY_SIZE(paths); i++) {
+    for (i = 0; i < count; i++) {
         u32 sz = 0;
         if (vfs_read_file(paths[i], buf, max_sz, &sz) == 0 && sz > 16384u) {
             *out_sz = sz;
@@ -831,17 +866,50 @@ static void try_auto_connect(void)
     }
 }
 
+static void probe_sdio_chip_id(void)
+{
+    u8 c0 = 0, c1 = 0, c2 = 0, cis[128];
+    u32 cis_ptr = 0, i;
+
+    /* CCCR 0x09..0x0B holds the 24-bit Common CIS Pointer in function 0 space. */
+    if (sdio_readb(SDIO_HOST_INDEX, 0u, 0x09u, &c0) == 0 &&
+        sdio_readb(SDIO_HOST_INDEX, 0u, 0x0Au, &c1) == 0 &&
+        sdio_readb(SDIO_HOST_INDEX, 0u, 0x0Bu, &c2) == 0) {
+        cis_ptr = (u32)c0 | ((u32)c1 << 8) | ((u32)c2 << 16);
+    }
+    if (cis_ptr >= 0x1000u && cis_ptr < 0x1F000u) {
+        for (i = 0; i < sizeof(cis); i++) {
+            if (sdio_readb(SDIO_HOST_INDEX, 0u, cis_ptr + i, &cis[i]) != 0) {
+                break;
+            }
+        }
+        if (i >= 6u && mwifiex_parse_cis_manfid(cis, i, &W.sdio_vid,
+                                                &W.sdio_pid) == 0) {
+            pr_info("wlan: SDIO CIS VID=0x%04x PID=0x%04x (%s)\n",
+                    W.sdio_vid, W.sdio_pid,
+                    W.sdio_pid == 0x912Du ? "Marvell 88W8897"
+                                          : "Marvell 88W8797");
+        }
+    }
+
+    if (W.sdio_pid == 0x912Du) {
+        W.is_8897 = 1;
+        W.reg = &reg_sd8897;
+    } else {
+        /* Surface 2 factory mrvlsd8797.inf confirms SD\VID_02DF&PID_9129
+         * (Marvell Avastar 88W8797), using the reg_sd87xx SDIO map. */
+        W.is_8897 = 0;
+        W.reg = &reg_sd87xx;
+    }
+}
+
 int wlan_init(void)
 {
     u32 resp[4], rlen = 0;
     u8 v = 0, hw_rsp[128];
 
     memset(&W, 0, sizeof(W));
-#if defined(SRTOS_SOC_TEGRA114)
-    W.reg = &reg_sd8897;
-#else
     W.reg = &reg_sd87xx;
-#endif
     pr_info("wlan: probing %s on sdmmc%d (SDIO)\n", PLATFORM_WIFI_NAME,
             SDIO_HOST_INDEX);
 
@@ -861,6 +929,7 @@ int wlan_init(void)
     }
 
     (void)sdio_readb(SDIO_HOST_INDEX, 0u, 0x00u, &W.cccr_rev);
+    probe_sdio_chip_id();
     /* Enable SDIO Function 1, wait ready, set 4-bit bus width & 256B blksize */
     (void)sdio_writeb(SDIO_HOST_INDEX, 0u, 0x02u, 0x02u);
     mdelay(10);
@@ -919,10 +988,10 @@ const struct wlan_bss *wlan_get_bss(int idx)
 
 void wlan_dump(void)
 {
-    printk("wlan: %s (sdmmc%d) card=%s rca=0x%04x fw=%s conn=%s",
+    printk("wlan: %s (sdmmc%d) card=%s id=%04x:%04x rca=0x%04x fw=%s conn=%s",
            PLATFORM_WIFI_NAME, SDIO_HOST_INDEX,
-           W.present ? "present" : "absent", W.rca,
-           W.fw_ready ? "active" : "not-loaded",
+           W.present ? "present" : "absent", W.sdio_vid, W.sdio_pid,
+           W.rca, W.fw_ready ? "active" : "not-loaded",
            W.connected ? W.ssid : "disconnected");
     if (W.nd_registered) {
         printk(" mac=%02x:%02x:%02x:%02x:%02x:%02x",

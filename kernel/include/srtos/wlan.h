@@ -45,5 +45,7 @@ int  mwifiex_parse_scan_rsp(const u8 *rsp, u32 rsp_len, struct wlan_bss *out,
 u32  mwifiex_encap_txpd(u8 *out, u32 out_max, const u8 *eth, u32 eth_len);
 int  mwifiex_decap_rxpd(const u8 *in, u32 in_len, const u8 **eth_out,
                         u32 *eth_len_out);
+int  mwifiex_parse_cis_manfid(const u8 *cis, u32 cis_len, u16 *vid_out,
+                              u16 *pid_out);
 
 #endif

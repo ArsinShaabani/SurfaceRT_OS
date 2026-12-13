@@ -212,7 +212,7 @@ class SimOS:
         self.boot_ts = time.time()
         self.board = "Surface 2 (2013)"
         self.soc = "Tegra 4 (T114)"
-        self.fw_present = (ROOT / ".firmware" / "sd8897.bin").exists()
+        self.fw_present = (ROOT / ".firmware" / "88w8797.bin").exists()
         self.wlan_ready = True
         self.wlan_connected = False
         self.wlan_ssid = ""
@@ -236,8 +236,8 @@ class SimOS:
             "[0.240] sdmmc4: eMMC ready (29820 MiB), RCA 0x0001",
             "[0.275] ehci: Tegra USB1 host ready (RNDIS/CDC-ECM + HID)",
             "[0.310] net: stack ready (ARP/IPv4/ICMP/UDP + lo0 127.0.0.1)",
-            "[0.360] wlan: Marvell 88W8897 (sdmmc1) %s -> wlan0 UP" % (
-                "firmware sd8897.bin (700 KiB) active" if self.fw_present
+            "[0.360] wlan: Marvell 88W8797 (02DF:9129 on sdmmc1) %s -> wlan0 UP" % (
+                "firmware 88w8797.bin (521 KiB) active" if self.fw_present
                 else "ready (emulated FW / run fetch_wifi_firmware.py)"
             ),
         ]
@@ -292,11 +292,11 @@ class SimOS:
                 "Display : 1920x1080 simplefb + PWM0 Backlight %d%%\n"
                 "PMIC    : TI TPS65913 Palmas (0x58) + TPS65090 (0x48)\n"
                 "Thermal : board 34 C, cpu_die 41 C | uptime %d s\n"
-                "Wi-Fi   : Marvell 88W8897 (sdmmc1) %s %s" % (
+                "Wi-Fi   : Marvell 88W8797 (02DF:9129 on sdmmc1) %s %s" % (
                     self.board, self.soc, self.backlight, self.uptime_s(),
                     "connected -> " + self.wlan_ssid + " (" + self.wlan_ip + ")"
                     if self.wlan_connected else "ready (disconnected)",
-                    "[FW blob cached]" if self.fw_present else "[no .firmware/sd8897.bin]")
+                    "[FW blob cached]" if self.fw_present else "[no .firmware/88w8797.bin]")
             )
         if cmd == "wifi":
             sub = args[0].lower() if args else "status"
@@ -312,7 +312,7 @@ class SimOS:
                 return msg
             if sub == "disconnect":
                 return self.wifi_disconnect()
-            return "wlan0: chip=Marvell 88W8897 fw=%s conn=%s ip=%s" % (
+            return "wlan0: chip=Marvell 88W8797 (02DF:9129) fw=%s conn=%s ip=%s" % (
                 "active" if self.wlan_ready else "down",
                 self.wlan_ssid if self.wlan_connected else "no",
                 self.wlan_ip)
@@ -555,7 +555,7 @@ def run_gui():
                 ("Display / PWM0", "1920x1080 simplefb  |  Backlight %d%%" % sim.backlight),
                 ("PMIC / Charger", "TI TPS65913 Palmas (0x58) + TPS65090 (0x48)"),
                 ("Thermal", "Board 34 C | CPU Die 41 C (NCT1008 @ 0x4C)"),
-                ("Wi-Fi (SDMMC1)", "Marvell 88W8897  |  %s" % (
+                ("Wi-Fi (SDMMC1)", "Marvell 88W8797 (02DF:9129)  |  %s" % (
                     "%s (%s)" % (sim.wlan_ssid, sim.wlan_ip) if sim.wlan_connected else "Ready (use Menu #2)")),
                 ("Backup USB Net", "RNDIS / CDC-ECM (EHCI +0x100 Host Mode)"),
             ]
