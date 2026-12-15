@@ -219,20 +219,36 @@ void chip8_tick_timers(struct chip8_vm *vm)
 /* Built-in native playable Breakout/Pong arcade engine (silky 60fps 1080p)
  * alongside the real CHIP-8 ROM VM so the console is fun immediately on Day 1! */
 static struct chip8_vm g_c8;
+static u8 g_c8_prev[CHIP8_W * CHIP8_H];
 static int g_mode; /* 0=Native Breakout Arcade, 1=CHIP-8 ROM VM */
 static char g_rom_name[64] = "Built-in: Surface Breakout (60fps)";
 static int g_hdmi_mode;
 static int g_ball_x, g_ball_y, g_ball_vx, g_ball_vy;
-static int g_pad_x, g_score, g_lives;
+static int g_prev_ball_x, g_prev_ball_y;
+static int g_pad_x, g_prev_pad_x, g_score, g_lives;
 static u8 g_bricks[5][10];
 static u32 g_last_tick;
+
+#define RETRO_BG_COL 0x00050810u
+
+static void retro_draw_hud_pill(void)
+{
+    char hud[64];
+    u32 w = fb_width();
+    u32 vx = (w > 660) ? (w - 640) / 2 : 10;
+    fb_fill_rect(vx, 68, 640, 14, 0x000A111D);
+    snprintf(hud, sizeof(hud), "SCORE: %d   |   LIVES: %d   |   60 FPS ZERO-FLICKER",
+             g_score, g_lives);
+    fb_draw_text(vx + 8, 70, hud, 0x0070F8C8, 0, 1);
+}
 
 static void arcade_reset(void)
 {
     int r, c;
     g_ball_x = 320; g_ball_y = 280;
+    g_prev_ball_x = 320; g_prev_ball_y = 280;
     g_ball_vx = 5;  g_ball_vy = -5;
-    g_pad_x = 270;
+    g_pad_x = 270;  g_prev_pad_x = 270;
     g_score = 0;
     g_lives = 3;
     for (r = 0; r < 5; r++) {
@@ -341,7 +357,8 @@ static void retro_draw(void)
                        "Touch D-Pad / Drag Screen | Keys: A/D or Arrows | Load .CH8 via File Explorer");
 
     /* Game viewport frame (640 x 400) */
-    fb_draw_box(vx - 4, vy - 4, 648, 408, 0x009B59B6, 0x00050810);
+    fb_draw_box(vx - 4, vy - 4, 648, 408, 0x009B59B6, RETRO_BG_COL);
+    retro_draw_hud_pill();
 
     if (g_mode == 0) {
         /* Native 60fps Breakout Arcade */
@@ -358,13 +375,16 @@ static void retro_draw(void)
                 }
             }
         }
-        /* Paddle */
+        /* Paddle & Ball */
         fb_fill_rect(vx + (u32)g_pad_x, vy + 368, 104, 14, 0x0060E0FF);
-        /* Ball */
         fb_fill_rect(vx + (u32)g_ball_x, vy + (u32)g_ball_y, 12, 12, 0x00FFFFFF);
+        g_prev_pad_x = g_pad_x;
+        g_prev_ball_x = g_ball_x;
+        g_prev_ball_y = g_ball_y;
     } else {
         /* CHIP-8 64x32 scaled 10x -> 640x320 */
         int cy, cx;
+        memcpy(g_c8_prev, g_c8.fb, sizeof(g_c8_prev));
         for (cy = 0; cy < CHIP8_H; cy++) {
             for (cx = 0; cx < CHIP8_W; cx++) {
                 if (g_c8.fb[cy * CHIP8_W + cx]) {
@@ -380,21 +400,36 @@ static void retro_draw(void)
 
 static void retro_tick(u32 now_ms)
 {
-    if ((u32)(now_ms - g_last_tick) < 25u) {
+    u32 w = fb_width();
+    u32 vx = (w > 660) ? (w - 640) / 2 : 10;
+    u32 vy = 84;
+
+    if ((u32)(now_ms - g_last_tick) < 16u) {
         return;
     }
     g_last_tick = now_ms;
 
     if (g_mode == 0) {
-        int r, c;
+        int r, c, hud_dirty = 0;
+
+        /* Erase ONLY old ball & old paddle (zero full-screen flicker!) */
+        fb_fill_rect(vx + (u32)g_prev_ball_x, vy + (u32)g_prev_ball_y,
+                     12, 12, RETRO_BG_COL);
+        if (g_pad_x != g_prev_pad_x) {
+            fb_fill_rect(vx + (u32)g_prev_pad_x, vy + 368, 104, 14, RETRO_BG_COL);
+        }
+
         g_ball_x += g_ball_vx;
         g_ball_y += g_ball_vy;
-        if (g_ball_x <= 4 || g_ball_x >= 624) g_ball_vx = -g_ball_vx;
-        if (g_ball_y <= 4) g_ball_vy = -g_ball_vy;
+        if (g_ball_x <= 4) { g_ball_x = 4; g_ball_vx = -g_ball_vx; }
+        if (g_ball_x >= 624) { g_ball_x = 624; g_ball_vx = -g_ball_vx; }
+        if (g_ball_y <= 4) { g_ball_y = 4; g_ball_vy = -g_ball_vy; }
         if (g_ball_y >= 354 && g_ball_y <= 372 &&
             g_ball_x + 12 >= g_pad_x && g_ball_x <= g_pad_x + 104) {
-            g_ball_vy = - (g_ball_vy > 0 ? g_ball_vy : -g_ball_vy);
+            g_ball_y = 354;
+            g_ball_vy = -(g_ball_vy > 0 ? g_ball_vy : -g_ball_vy);
             g_score += 5;
+            hud_dirty = 1;
         }
         for (r = 0; r < 5; r++) {
             for (c = 0; c < 10; c++) {
@@ -403,27 +438,53 @@ static void retro_tick(u32 now_ms)
                 if (g_ball_x + 12 >= bx && g_ball_x <= bx + 54 &&
                     g_ball_y + 12 >= by && g_ball_y <= by + 18) {
                     g_bricks[r][c] = 0;
+                    /* Erase ONLY the broken brick */
+                    fb_fill_rect(vx + (u32)bx, vy + (u32)by, 54, 18, RETRO_BG_COL);
                     g_ball_vy = -g_ball_vy;
                     g_score += 25;
+                    hud_dirty = 1;
                 }
             }
         }
-        if (g_ball_y > 392) {
+        if (g_ball_y > 384) {
             g_lives--;
+            hud_dirty = 1;
             if (g_lives <= 0) {
                 arcade_reset();
+                app_request_redraw();
+                return;
             } else {
                 g_ball_x = 320; g_ball_y = 260; g_ball_vy = -5;
             }
         }
+
+        /* Draw ONLY updated paddle & ball */
+        fb_fill_rect(vx + (u32)g_pad_x, vy + 368, 104, 14, 0x0060E0FF);
+        fb_fill_rect(vx + (u32)g_ball_x, vy + (u32)g_ball_y, 12, 12, 0x00FFFFFF);
+        g_prev_pad_x = g_pad_x;
+        g_prev_ball_x = g_ball_x;
+        g_prev_ball_y = g_ball_y;
+        if (hud_dirty) {
+            retro_draw_hud_pill();
+        }
     } else {
-        int i;
+        /* CHIP-8 differential cell update: only paint changed pixels */
+        int i, cy, cx;
         for (i = 0; i < 6; i++) {
             chip8_step(&g_c8);
         }
         chip8_tick_timers(&g_c8);
+        for (cy = 0; cy < CHIP8_H; cy++) {
+            for (cx = 0; cx < CHIP8_W; cx++) {
+                u32 idx = (u32)cy * CHIP8_W + (u32)cx;
+                if (g_c8.fb[idx] != g_c8_prev[idx]) {
+                    g_c8_prev[idx] = g_c8.fb[idx];
+                    fb_fill_rect(vx + (u32)cx * 10u, vy + 40u + (u32)cy * 10u,
+                                 9, 9, g_c8.fb[idx] ? 0x0050F0A0 : RETRO_BG_COL);
+                }
+            }
+        }
     }
-    app_request_redraw();
 }
 
 static void retro_touch(u16 x, u16 y, int pressed, u8 gesture)
