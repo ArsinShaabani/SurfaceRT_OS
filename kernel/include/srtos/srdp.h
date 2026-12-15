@@ -49,6 +49,20 @@ enum srdp_type {
     SRDP_T_PONG = 9,
     SRDP_T_KEYFRAME_REQ = 10,
     SRDP_T_BYE = 11,
+    SRDP_T_INPUT_EVENT = 12,
+    SRDP_T_DECK_ACTION = 13,
+    SRDP_T_HOST_TELEMETRY = 14,
+};
+
+enum srdp_input_kind {
+    SRDP_IN_MOVE = 1,
+    SRDP_IN_LEFT_DOWN = 2,
+    SRDP_IN_LEFT_UP = 3,
+    SRDP_IN_RIGHT_CLICK = 4,
+    SRDP_IN_DOUBLE_CLICK = 5,
+    SRDP_IN_KEY_DOWN = 6,
+    SRDP_IN_KEY_UP = 7,
+    SRDP_IN_SCROLL = 8,
 };
 
 enum srdp_encoding {
@@ -140,6 +154,32 @@ struct __packed srdp_pong {
 
 struct __packed srdp_keyframe_req {
     u32 reason;
+};
+
+struct __packed srdp_input_event {
+    u8 kind;       /* enum srdp_input_kind */
+    u8 code;       /* HID usage code for key events */
+    u8 mods;       /* HID modifier mask */
+    u8 reserved;
+    u16 nx;        /* normalized 0..65535 */
+    u16 ny;        /* normalized 0..65535 */
+    s16 scroll_dy;
+    u16 pad;
+};
+
+struct __packed srdp_deck_action {
+    u16 action_id;
+    u16 flags;
+    char label[28];
+};
+
+struct __packed srdp_host_telemetry {
+    u8 cpu_pct;
+    u8 ram_pct;
+    u8 gpu_temp_c;
+    u8 net_mbps;
+    u32 uptime_s;
+    char host_name[24];
 };
 
 #endif /* SRTOS_SRDP_H */

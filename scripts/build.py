@@ -443,6 +443,9 @@ def build_tests(build, verbose, host_cc=None, run_tests=True):
                ROOT / "kernel" / "drivers" / "net" / "wlan_88w8797.c",
                ROOT / "kernel" / "drivers" / "net" / "usb_net.c",
                ROOT / "kernel" / "net" / "net.c",
+               ROOT / "kernel" / "services" / "app_mgr.c",
+               ROOT / "kernel" / "services" / "app_retro.c",
+               ROOT / "kernel" / "services" / "ota_svc.c",
                ROOT / "boot" / "elfload.c"]
     extra_libs = ["-lws2_32"] if (IS_WINDOWS and "cl" not in Path(cc).name.lower()) else []
     run([cc] + host_flags(cc) + ["-o", str(target)] + [str(s) for s in sources] + extra_libs,

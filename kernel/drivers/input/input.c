@@ -1,5 +1,5 @@
 /*
- * SurfaceRT_OS - input core with genuine USB HID Usage Page 0x07 scancodes
+ * SurfaceRT_OS - input core, adaptive smooth touch filter & USB HID Page 0x07
  */
 #include <srtos/input.h>
 #include <srtos/kernel.h>
@@ -7,7 +7,7 @@
 #include <srtos/console.h>
 #include <srtos/string.h>
 
-#define INPUT_QUEUE 64
+#define INPUT_QUEUE 128
 
 /* USB HID Usage Page 0x07 (Keyboard/Keypad) table */
 static const char hid_plain[128] = {
@@ -55,15 +55,145 @@ char input_hid_translate(u8 hid_usage, u8 mods)
     return hid_plain[hid_usage];
 }
 
+/* ------------------------------------------------ Adaptive Smooth Touch --- */
+void touch_filter_init(struct touch_filter *tf)
+{
+    if (tf) {
+        memset(tf, 0, sizeof(*tf));
+    }
+}
+
+static inline s32 iabs32(s32 v) { return v < 0 ? -v : v; }
+
+/*
+ * Velocity-adaptive exponential smoothing (One-Euro inspired):
+ *   - Small jitter (< 3 px) uses heavy damping (alpha ~ 0.25) for rock-steady taps.
+ *   - Medium motion uses smooth tracking (alpha ~ 0.50).
+ *   - Fast swipes / drags use crisp low-latency tracking (alpha ~ 0.82).
+ * Also recognizes tap, double-tap, long-press (right-click), directional swipes,
+ * and left-edge swipe-back.
+ */
+u8 touch_filter_update(struct touch_filter *tf, u16 raw_x, u16 raw_y,
+                       int pressed, u32 now_ms, u16 screen_w, u16 screen_h)
+{
+    u8 gesture = TOUCH_GESTURE_NONE;
+    if (!tf) {
+        return TOUCH_GESTURE_NONE;
+    }
+    if (screen_w && raw_x >= screen_w) {
+        raw_x = (u16)(screen_w - 1u);
+    }
+    if (screen_h && raw_y >= screen_h) {
+        raw_y = (u16)(screen_h - 1u);
+    }
+
+    if (pressed) {
+        tf->events++;
+        if (!tf->down) {
+            /* Finger touchdown: snap immediately for zero initial lag. */
+            tf->down = 1;
+            tf->down_ms = now_ms;
+            tf->start_x = raw_x;
+            tf->start_y = raw_y;
+            tf->fx_q8 = (s32)raw_x << 8;
+            tf->fy_q8 = (s32)raw_y << 8;
+            tf->x = raw_x;
+            tf->y = raw_y;
+            tf->dx = 0;
+            tf->dy = 0;
+            tf->long_fired = 0;
+            tf->moved = 0;
+        } else {
+            s32 prev_x = (s32)tf->x;
+            s32 prev_y = (s32)tf->y;
+            s32 rx_q8 = (s32)raw_x << 8;
+            s32 ry_q8 = (s32)raw_y << 8;
+            s32 dist = iabs32((s32)raw_x - prev_x) + iabs32((s32)raw_y - prev_y);
+            s32 alpha;
+
+            /* Velocity-adaptive alpha in Q8 (out of 256) */
+            if (dist <= 2) {
+                alpha = 48;   /* ~0.19: kill sub-pixel sensor jitter */
+            } else if (dist <= 10) {
+                alpha = 112;  /* ~0.44: silky slow drag */
+            } else if (dist <= 32) {
+                alpha = 176;  /* ~0.69: responsive tracking */
+            } else {
+                alpha = 224;  /* ~0.88: instant fast swipe */
+            }
+
+            tf->fx_q8 += ((rx_q8 - tf->fx_q8) * alpha) >> 8;
+            tf->fy_q8 += ((ry_q8 - tf->fy_q8) * alpha) >> 8;
+
+            tf->x = (u16)((tf->fx_q8 + 128) >> 8);
+            tf->y = (u16)((tf->fy_q8 + 128) >> 8);
+            tf->dx = (s16)((s32)tf->x - prev_x);
+            tf->dy = (s16)((s32)tf->y - prev_y);
+
+            if (iabs32((s32)tf->x - (s32)tf->start_x) > 18 ||
+                iabs32((s32)tf->y - (s32)tf->start_y) > 18) {
+                tf->moved = 1;
+            }
+            if (!tf->moved && !tf->long_fired &&
+                (u32)(now_ms - tf->down_ms) >= 550u) {
+                tf->long_fired = 1;
+                gesture = TOUCH_GESTURE_LONG_PRESS;
+            }
+        }
+    } else if (tf->down) {
+        /* Finger lifted: classify tap / double-tap / swipe / edge-back */
+        s32 total_dx = (s32)tf->x - (s32)tf->start_x;
+        s32 total_dy = (s32)tf->y - (s32)tf->start_y;
+        s32 adx = iabs32(total_dx);
+        s32 ady = iabs32(total_dy);
+        u32 dur = now_ms - tf->down_ms;
+
+        tf->down = 0;
+        tf->dx = 0;
+        tf->dy = 0;
+
+        if (!tf->long_fired) {
+            if (!tf->moved && dur < 450u) {
+                if (tf->last_tap_ms &&
+                    (u32)(now_ms - tf->last_tap_ms) < 360u &&
+                    iabs32((s32)tf->x - (s32)tf->last_tap_x) < 48 &&
+                    iabs32((s32)tf->y - (s32)tf->last_tap_y) < 48) {
+                    gesture = TOUCH_GESTURE_DOUBLE_TAP;
+                    tf->last_tap_ms = 0;
+                } else {
+                    gesture = TOUCH_GESTURE_TAP;
+                    tf->last_tap_ms = now_ms;
+                    tf->last_tap_x = tf->x;
+                    tf->last_tap_y = tf->y;
+                }
+            } else if (dur < 700u && (adx >= 80 || ady >= 80)) {
+                if (tf->start_x < 48u && total_dx >= 80 && adx > ady) {
+                    gesture = TOUCH_GESTURE_EDGE_BACK;
+                } else if (adx >= ady) {
+                    gesture = (total_dx > 0) ? TOUCH_GESTURE_SWIPE_RIGHT
+                                             : TOUCH_GESTURE_SWIPE_LEFT;
+                } else {
+                    gesture = (total_dy > 0) ? TOUCH_GESTURE_SWIPE_DOWN
+                                             : TOUCH_GESTURE_SWIPE_UP;
+                }
+            }
+        }
+    }
+
+    return gesture;
+}
+
 #ifndef SRTOS_HOST
 
 static struct input_event queue[INPUT_QUEUE];
 static volatile u32 head, tail;
+static struct touch_state g_touch;
 
 int input_init(void)
 {
     head = tail = 0;
-    pr_info("input: core ready (%d event queue, USB HID page 0x07)\n",
+    memset(&g_touch, 0, sizeof(g_touch));
+    pr_info("input: core ready (%d event queue, smooth touch + USB HID 0x07)\n",
             INPUT_QUEUE);
     return 0;
 }
@@ -72,7 +202,14 @@ static void queue_push(const struct input_event *ev)
 {
     u32 next = (head + 1u) % INPUT_QUEUE;
     if (next == tail) {
-        return;
+        /* Drop oldest move event rather than losing a release/gesture/key */
+        if (queue[tail].type == INPUT_POINTER_MOVE ||
+            (queue[tail].type == INPUT_TOUCH && queue[tail].code == TOUCH_GESTURE_NONE &&
+             queue[tail].pressed)) {
+            tail = (tail + 1u) % INPUT_QUEUE;
+        } else {
+            return;
+        }
     }
     queue[head] = *ev;
     head = next;
@@ -132,8 +269,44 @@ void input_report_pointer(u16 x, u16 y, int buttons)
     ev.x = x;
     ev.y = y;
     ev.code = (u8)buttons;
+    ev.pressed = (u8)(buttons ? 1 : 0);
     ev.timestamp_ms = (u32)clock_uptime_ms();
+    g_touch.dx = (s16)((s32)x - (s32)g_touch.x);
+    g_touch.dy = (s16)((s32)y - (s32)g_touch.y);
+    g_touch.x = x;
+    g_touch.y = y;
+    g_touch.down = buttons ? 1 : 0;
+    g_touch.events++;
     queue_push(&ev);
+}
+
+void input_report_touch(u16 x, u16 y, int pressed, u8 gesture)
+{
+    struct input_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = INPUT_TOUCH;
+    ev.x = x;
+    ev.y = y;
+    ev.pressed = (u8)(pressed ? 1 : 0);
+    ev.code = gesture;
+    ev.timestamp_ms = (u32)clock_uptime_ms();
+    g_touch.dx = (s16)((s32)x - (s32)g_touch.x);
+    g_touch.dy = (s16)((s32)y - (s32)g_touch.y);
+    g_touch.x = x;
+    g_touch.y = y;
+    g_touch.down = pressed ? 1 : 0;
+    if (gesture != TOUCH_GESTURE_NONE) {
+        g_touch.last_gesture = gesture;
+    }
+    g_touch.events++;
+    queue_push(&ev);
+}
+
+void input_get_touch_state(struct touch_state *out)
+{
+    if (out) {
+        *out = g_touch;
+    }
 }
 
 void input_inject_console(void)

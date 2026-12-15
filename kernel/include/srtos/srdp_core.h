@@ -86,6 +86,12 @@ int srdp_build_hello_ack(const struct srdp_sink *s, u8 *out, u32 out_len,
                          u8 format, u16 max_datagram);
 int srdp_build_pong(const struct srdp_sink *s, u32 cookie, u8 *out, u32 out_len);
 int srdp_build_keyframe_req(u32 session, u32 reason, u8 *out, u32 out_len);
+int srdp_build_input_event(u32 session, const struct srdp_input_event *in,
+                           u8 *out, u32 out_len);
+int srdp_build_deck_action(u32 session, u16 action_id, const char *label,
+                           u8 *out, u32 out_len);
+int srdp_parse_host_telemetry(const u8 *packet, u32 len,
+                              struct srdp_host_telemetry *out);
 
 /* helpers shared with the tests */
 int srdp_rle_decode(const u8 *src, u32 len, u32 *dst, u32 dst_pixels);

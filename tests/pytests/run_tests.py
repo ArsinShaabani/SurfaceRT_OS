@@ -386,6 +386,38 @@ def test_images():
         check(rc_chk.returncode == 0, "fetch_wifi_firmware --check exits cleanly")
 
 
+def test_v2_host_protocols():
+    print("v2.0 touch-back, stream deck, telemetry & ota_push")
+    import srdp
+    import ota_push
+
+    # SRDP Touch-Back input event parse
+    in_payload = srdp.INPUT_EVENT.pack(srdp.IN_RIGHT_CLICK, 0, 0, 0, 32768, 16384, 0, 0)
+    in_pkt = srdp.packet(srdp.T_INPUT_EVENT, in_payload, session=9)
+    parsed = srdp.parse_input_event(in_pkt)
+    check(parsed is not None and parsed["kind"] == srdp.IN_RIGHT_CLICK,
+          "SRDP Touch-Back input event roundtrip")
+    check(parsed["nx"] == 32768 and parsed["ny"] == 16384,
+          "SRDP Touch-Back normalized coords")
+
+    # SRDP Stream Deck action parse
+    dk_payload = srdp.DECK_ACTION.pack(7, 0, b"SCREENSHOT")
+    dk_pkt = srdp.packet(srdp.T_DECK_ACTION, dk_payload, session=9)
+    dk = srdp.parse_deck_action(dk_pkt)
+    check(dk is not None and dk["action_id"] == 7 and dk["label"] == "SCREENSHOT",
+          "SRDP Stream Deck action roundtrip")
+
+    # SRDP Host Telemetry build
+    tm = srdp.host_telemetry(45, 70, 58, 12, 3600, "DevPC", session=9)
+    check(len(tm) == srdp.HDR.size + srdp.HOST_TELEMETRY.size,
+          "SRDP Host Telemetry wire size matches C struct")
+
+    # OTA push packet header check
+    opkt = ota_push.build_packet(ota_push.OTA_T_HELLO, 1, 0, b"test")
+    check(opkt[:4] == b"SOTA" and len(opkt) == ota_push.HDR.size + 4,
+          "OTA packet wire format matches C struct")
+
+
 def main():
     print("SurfaceRT_OS python tests\n")
     test_elf2pe()
@@ -394,6 +426,7 @@ def main():
     test_platforms()
     test_usb_package()
     test_protocol_vectors()
+    test_v2_host_protocols()
     test_toolchain_fetch_helpers()
     test_images()
     print("\n%d checks, %d failure(s)" % (CHECKS, len(FAILURES)))

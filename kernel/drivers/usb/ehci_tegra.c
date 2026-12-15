@@ -535,6 +535,16 @@ int usb_init(void)
 #endif
     if (tegra_dev_accessible(TEGRA_CLK_XUSB_HOST)) {
         u32 xsc = readl(TEGRA_XUSB_BASE + 0x420u);
+        u32 mux = readl(TEGRA_XUSB_PADCTL_BASE + XUSB_PADCTL_USB2_PAD_MUX);
+        /* TRM p.1649-1650: bits [3:0] select USB2 OTG Pad Port 0/1 owner
+         * (0 = SNPS/EHCI, 1 = XUSB). Route USB2 pads to EHCI so keyboards,
+         * mice, gamepads, and RNDIS work without XUSB Falcon firmware. */
+        if (mux & 0x0Fu) {
+            writel(mux & ~0x0Fu, TEGRA_XUSB_PADCTL_BASE + XUSB_PADCTL_USB2_PAD_MUX);
+            mdelay(2);
+            pr_info("usb: XUSB_PADCTL_USB2_PAD_MUX 0x%08x -> 0x%08x (EHCI)\n",
+                    mux, mux & ~0x0Fu);
+        }
         pos += snprintf(g_usb_status + pos, sizeof(g_usb_status) - (size_t)pos,
                         "XUSB(%08x) ", xsc);
         pr_info("usb: Tegra XUSB xHCI clocked @ 0x%08x (portsc=0x%08x)\n",

@@ -405,3 +405,52 @@ int srdp_build_keyframe_req(u32 session, u32 reason, u8 *out, u32 out_len)
     memcpy(out + sizeof(struct srdp_hdr), &req, sizeof(req));
     return n;
 }
+
+int srdp_build_input_event(u32 session, const struct srdp_input_event *in,
+                           u8 *out, u32 out_len)
+{
+    int n;
+    if (!in) {
+        return -1;
+    }
+    n = put_header(out, out_len, SRDP_T_INPUT_EVENT, sizeof(*in), session);
+    if (n < 0) {
+        return -1;
+    }
+    memcpy(out + sizeof(struct srdp_hdr), in, sizeof(*in));
+    return n;
+}
+
+int srdp_build_deck_action(u32 session, u16 action_id, const char *label,
+                           u8 *out, u32 out_len)
+{
+    struct srdp_deck_action act;
+    int n = put_header(out, out_len, SRDP_T_DECK_ACTION, sizeof(act), session);
+    if (n < 0) {
+        return -1;
+    }
+    memset(&act, 0, sizeof(act));
+    act.action_id = action_id;
+    if (label) {
+        strlcpy(act.label, label, sizeof(act.label));
+    }
+    memcpy(out + sizeof(struct srdp_hdr), &act, sizeof(act));
+    return n;
+}
+
+int srdp_parse_host_telemetry(const u8 *packet, u32 len,
+                              struct srdp_host_telemetry *out)
+{
+    struct srdp_hdr h;
+    if (!packet || !out || len < sizeof(h) + sizeof(*out)) {
+        return -1;
+    }
+    memcpy(&h, packet, sizeof(h));
+    if (h.magic != SRDP_MAGIC || h.version != SRDP_VERSION ||
+        h.type != SRDP_T_HOST_TELEMETRY || h.payload_len < sizeof(*out)) {
+        return -1;
+    }
+    memcpy(out, packet + sizeof(h), sizeof(*out));
+    out->host_name[sizeof(out->host_name) - 1] = 0;
+    return 0;
+}

@@ -16,8 +16,8 @@
 #include <stdarg.h>
 #include <srtos/types.h>
 
-#define SRT_MODULE_ABI 1
-#define SRT_MODULE_MAX 8
+#define SRT_MODULE_ABI 2
+#define SRT_MODULE_MAX 16
 #define SRT_MODULE_NAME_MAX 24
 
 struct srt_frame_info {
@@ -53,6 +53,12 @@ struct srt_host_api {
 
     int (*thread_create)(const char *name, void (*fn)(void *), void *arg,
                          u32 stack);
+
+    /* ABI v2 extensions (backwards compatible with ABI v1 modules) */
+    void (*fb_draw_text)(u32 x, u32 y, const char *text, u32 fg, u32 bg, u32 scale);
+    void (*fb_draw_box)(u32 x, u32 y, u32 w, u32 h, u32 border, u32 fill);
+    int (*app_register)(const void *srt_app_ptr);
+    int (*icmp_ping)(u32 ip, u32 timeout_ms);
 };
 
 struct srt_module {

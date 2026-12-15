@@ -12,6 +12,7 @@
 #include <srtos/fs.h>
 #include <srtos/fb.h>
 #include <srtos/arch.h>
+#include <srtos/app.h>
 
 #define SVC_MAX 12
 #define MODULE_LOAD_BASE 0x90000000u
@@ -69,6 +70,11 @@ static int api_thread_create(const char *name, void (*fn)(void *), void *arg,
     return thread_create(name, fn, arg, stack) ? 0 : -1;
 }
 
+static int api_app_register(const void *p)
+{
+    return app_register((const struct srt_app *)p);
+}
+
 static void build_host_api(void)
 {
     memset(&host_api, 0, sizeof(host_api));
@@ -91,6 +97,10 @@ static void build_host_api(void)
     host_api.vfs_read = vfs_read_file;
     host_api.vfs_write = vfs_write_file;
     host_api.thread_create = api_thread_create;
+    host_api.fb_draw_text = fb_draw_text;
+    host_api.fb_draw_box = fb_draw_box;
+    host_api.app_register = api_app_register;
+    host_api.icmp_ping = icmp_ping;
 }
 
 void svc_manager_init(void)

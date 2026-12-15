@@ -14,11 +14,14 @@ rectangle diff and the RLE encoder.
 """
 
 import argparse
+import ctypes
 import os
+import platform
 import random
 import select
 import socket
 import struct
+import subprocess
 import sys
 import time
 
@@ -37,9 +40,105 @@ except ImportError:  # pragma: no cover
     HAVE_PIL = False
 
 
+class Win32Controller:
+    """Zero-dependency Windows Touch-Back mouse/keyboard & Stream Deck executor."""
+
+    def __init__(self, enabled=True):
+        self.enabled = enabled and (os.name == "nt")
+        self.user32 = ctypes.windll.user32 if self.enabled else None
+
+    def _screen_size(self):
+        return (self.user32.GetSystemMetrics(0), self.user32.GetSystemMetrics(1))
+
+    def _tap_vk(self, vk):
+        self.user32.keybd_event(vk, 0, 0, 0)
+        self.user32.keybd_event(vk, 0, 2, 0)
+
+    def _combo(self, vks):
+        for vk in vks:
+            self.user32.keybd_event(vk, 0, 0, 0)
+        for vk in reversed(vks):
+            self.user32.keybd_event(vk, 0, 2, 0)
+
+    def handle_input(self, ev):
+        if not self.enabled or not ev:
+            return
+        w, h = self._screen_size()
+        px = int((ev["nx"] * max(1, w - 1)) // 65535)
+        py = int((ev["ny"] * max(1, h - 1)) // 65535)
+        k = ev["kind"]
+        if k in (srdp.IN_MOVE, srdp.IN_LEFT_DOWN, srdp.IN_LEFT_UP,
+                 srdp.IN_RIGHT_CLICK, srdp.IN_DOUBLE_CLICK):
+            self.user32.SetCursorPos(px, py)
+        if k == srdp.IN_LEFT_DOWN:
+            self.user32.mouse_event(0x0002, 0, 0, 0, 0)
+        elif k == srdp.IN_LEFT_UP:
+            self.user32.mouse_event(0x0004, 0, 0, 0, 0)
+        elif k == srdp.IN_RIGHT_CLICK:
+            self.user32.mouse_event(0x0008, 0, 0, 0, 0)
+            self.user32.mouse_event(0x0010, 0, 0, 0, 0)
+        elif k == srdp.IN_DOUBLE_CLICK:
+            for _ in range(2):
+                self.user32.mouse_event(0x0002, 0, 0, 0, 0)
+                self.user32.mouse_event(0x0004, 0, 0, 0, 0)
+
+    def handle_deck(self, act):
+        if not self.enabled or not act:
+            return
+        aid = act["action_id"]
+        if aid == 1:
+            self._tap_vk(0xB3)  # VK_MEDIA_PLAY_PAUSE
+        elif aid == 2:
+            self._tap_vk(0xB0)  # VK_MEDIA_NEXT_TRACK
+        elif aid == 3:
+            self._tap_vk(0xAF)  # VK_VOLUME_UP
+        elif aid == 4:
+            self._tap_vk(0xAE)  # VK_VOLUME_DOWN
+        elif aid == 5:
+            self._tap_vk(0xAD)  # VK_VOLUME_MUTE
+        elif aid == 6:
+            self._combo([0x11, 0x10, 0x4D])  # Ctrl+Shift+M (Teams/Zoom mute)
+        elif aid == 7:
+            self._combo([0x5B, 0x10, 0x53])  # Win+Shift+S
+        elif aid == 8:
+            self._combo([0x11, 0x10, 0x1B])  # Ctrl+Shift+Esc
+        elif aid == 9:
+            subprocess.Popen(["powershell.exe"], creationflags=0x00000010)
+        elif aid == 10:
+            os.startfile("https://github.com/ArsinShaabani/SurfaceRT_OS")
+        elif aid == 11:
+            self._combo([0x12, 0x09])  # Alt+Tab
+        elif aid == 12:
+            self.user32.LockWorkStation()
+
+
+def sample_host_telemetry():
+    """Return (cpu_pct, ram_pct, host_name) without requiring psutil."""
+    host = platform.node() or "Windows-PC"
+    ram_pct = 0
+    if os.name == "nt":
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+        ms = MEMORYSTATUSEX()
+        ms.dwLength = ctypes.sizeof(ms)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            ram_pct = int(ms.dwMemoryLoad)
+    return (0, ram_pct, host)
+
+
 class Sender:
     def __init__(self, host, ctrl_port=srdp.CTRL_PORT, video_port=None, fps=30,
-                 rle=True, session=None, verbose=False):
+                 rle=True, session=None, verbose=False, touch_control=False):
         self.host = host
         self.ctrl_port = ctrl_port
         self.video_port = video_port or (ctrl_port + 1)
@@ -47,6 +146,7 @@ class Sender:
         self.rle = rle
         self.session = session or random.randint(1, 0x7FFFFFFF)
         self.verbose = verbose
+        self.win_ctrl = Win32Controller(enabled=touch_control)
         self.ctrl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.video = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.video.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
@@ -58,6 +158,8 @@ class Sender:
         self.keyframe_requests = 0
         self.force_keyframe = True
         self.cookie = 1
+        self.input_events_rx = 0
+        self.deck_actions_rx = 0
 
     # ------------------------------------------------------------- session --
     def connect(self, width, height, timeout=5.0):
@@ -102,6 +204,23 @@ class Sender:
             elif ptype == srdp.T_KEYFRAME_REQ:
                 self.keyframe_requests += 1
                 self.force_keyframe = True
+            elif ptype == srdp.T_INPUT_EVENT:
+                ev = srdp.parse_input_event(data)
+                if ev:
+                    self.input_events_rx += 1
+                    self.win_ctrl.handle_input(ev)
+            elif ptype == srdp.T_DECK_ACTION:
+                act = srdp.parse_deck_action(data)
+                if act:
+                    self.deck_actions_rx += 1
+                    if self.verbose:
+                        print("deck action #%d: %s" % (act["action_id"], act["label"]))
+                    self.win_ctrl.handle_deck(act)
+
+    def send_telemetry(self, uptime_s):
+        cpu, ram, host = sample_host_telemetry()
+        pkt = srdp.host_telemetry(cpu, ram, 0, 0, uptime_s, host, self.session)
+        self.ctrl.sendto(pkt, (self.host, self.ctrl_port))
 
     def send_ping(self):
         self.cookie = (self.cookie + 1) & 0xFFFFFFFF
@@ -273,12 +392,14 @@ def main(argv=None):
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--no-rle", action="store_true")
     ap.add_argument("--frames", type=int, default=0, help="0 = run forever")
+    ap.add_argument("--touch-control", action="store_true",
+                    help="enable Touch-Back PC mouse/keyboard & Stream Deck control")
     ap.add_argument("--stats", action="store_true")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args(argv)
 
     sender = Sender(args.host, args.port, fps=args.fps, rle=not args.no_rle,
-                    verbose=args.verbose)
+                    verbose=args.verbose, touch_control=args.touch_control)
     src = args.source
     if src == "screen" and not HAVE_PIL:
         print("Pillow is not installed - falling back to the test pattern")
@@ -306,6 +427,7 @@ def main(argv=None):
             sender.poll()
             if tick >= next_ping:
                 sender.send_ping()
+                sender.send_telemetry(int(tick - start))
                 next_ping = tick + 1.0
 
             if src == "test":

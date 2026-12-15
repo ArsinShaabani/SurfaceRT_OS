@@ -19,6 +19,8 @@
 #include <srtos/net.h>
 #include <srtos/wlan.h>
 #include <srtos/usb.h>
+#include <srtos/app.h>
+#include <srtos/ota.h>
 #include "../boot/elfload.h"
 #include "../boot/efi.h"
 
@@ -774,6 +776,146 @@ static void test_wifi_and_rndis(void)
     }
 }
 
+/* Portable CHIP-8 core declarations from kernel/services/app_retro.c */
+struct chip8_vm {
+    u8 mem[4096]; u8 v[16]; u16 I; u16 pc; u16 stack[16]; u8 sp;
+    u8 dt; u8 st; u8 keys[16]; u8 fb[64 * 32]; u32 rng; u32 cycles;
+};
+void chip8_init(struct chip8_vm *vm);
+int chip8_load_rom(struct chip8_vm *vm, const u8 *rom, u32 len);
+void chip8_step(struct chip8_vm *vm);
+
+static void test_v2_all_in_one_suite(void)
+{
+    printf("v2.0 smooth touch, srdp touch-back, ota crc32/elf, chip8, app registry\n");
+
+    /* 1. Smooth touch filter + gesture recognizer */
+    {
+        struct touch_filter tf;
+        u8 g;
+        touch_filter_init(&tf);
+        g = touch_filter_update(&tf, 500, 300, 1, 100, 1920, 1080);
+        CHECK_EQ(g, TOUCH_GESTURE_NONE);
+        CHECK_EQ(tf.x, 500);
+        g = touch_filter_update(&tf, 502, 301, 1, 120, 1920, 1080);
+        CHECK(tf.x >= 500 && tf.x <= 502);
+        g = touch_filter_update(&tf, 502, 301, 0, 180, 1920, 1080);
+        CHECK_EQ(g, TOUCH_GESTURE_TAP);
+        (void)touch_filter_update(&tf, 505, 305, 1, 240, 1920, 1080);
+        g = touch_filter_update(&tf, 505, 305, 0, 290, 1920, 1080);
+        CHECK_EQ(g, TOUCH_GESTURE_DOUBLE_TAP);
+        (void)touch_filter_update(&tf, 800, 400, 1, 1000, 1920, 1080);
+        g = touch_filter_update(&tf, 800, 400, 1, 1600, 1920, 1080);
+        CHECK_EQ(g, TOUCH_GESTURE_LONG_PRESS);
+        (void)touch_filter_update(&tf, 800, 400, 0, 1650, 1920, 1080);
+        (void)touch_filter_update(&tf, 12, 500, 1, 2000, 1920, 1080);
+        (void)touch_filter_update(&tf, 180, 505, 1, 2080, 1920, 1080);
+        g = touch_filter_update(&tf, 180, 505, 0, 2120, 1920, 1080);
+        CHECK_EQ(g, TOUCH_GESTURE_EDGE_BACK);
+    }
+
+    /* 2. SRDP Touch-Back, Stream Deck & Host Telemetry codecs */
+    {
+        struct srdp_input_event in;
+        struct srdp_host_telemetry t_in, t_out;
+        u8 pkt[128];
+        int n;
+        memset(&in, 0, sizeof(in));
+        in.kind = SRDP_IN_RIGHT_CLICK;
+        in.nx = 32768; in.ny = 16384;
+        n = srdp_build_input_event(42, &in, pkt, sizeof(pkt));
+        CHECK_EQ(n, (int)(sizeof(struct srdp_hdr) + sizeof(in)));
+
+        n = srdp_build_deck_action(42, 7, "SCREENSHOT", pkt, sizeof(pkt));
+        CHECK_EQ(n, (int)(sizeof(struct srdp_hdr) + sizeof(struct srdp_deck_action)));
+
+        memset(&t_in, 0, sizeof(t_in));
+        t_in.cpu_pct = 37; t_in.ram_pct = 62; t_in.gpu_temp_c = 54;
+        strcpy(t_in.host_name, "WorkPC");
+        {
+            struct srdp_hdr h;
+            memset(&h, 0, sizeof(h));
+            h.magic = SRDP_MAGIC; h.version = SRDP_VERSION;
+            h.type = SRDP_T_HOST_TELEMETRY; h.payload_len = sizeof(t_in);
+            memcpy(pkt, &h, sizeof(h));
+            memcpy(pkt + sizeof(h), &t_in, sizeof(t_in));
+            CHECK_EQ(srdp_parse_host_telemetry(pkt, sizeof(h) + sizeof(t_in), &t_out), 0);
+            CHECK_EQ(t_out.cpu_pct, 37);
+            CHECK_EQ(t_out.ram_pct, 62);
+            CHECK_EQ(strcmp(t_out.host_name, "WorkPC"), 0);
+        }
+    }
+
+    /* 3. Wi-Fi OTA chunk reassembly, CRC32 & ELF32/ARM header guard */
+    {
+        u8 stage[256], elf[64], pkt[128], rep[32];
+        struct ota_state st;
+        struct ota_hdr h;
+        struct ota_hello_payload hp;
+        int commit = 0;
+
+        memset(elf, 0, sizeof(elf));
+        elf[0] = 0x7F; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+        elf[4] = 1; elf[5] = 1; elf[18] = 40; elf[19] = 0;
+        CHECK_EQ(ota_validate_elf32_arm(elf, sizeof(elf)), 0);
+        CHECK_EQ(ota_crc32("123456789", 9), 0xCBF43926u);
+
+        ota_state_init(&st, stage, sizeof(stage));
+        memset(&h, 0, sizeof(h)); memset(&hp, 0, sizeof(hp));
+        h.magic = OTA_MAGIC; h.type = OTA_T_HELLO; h.data_len = sizeof(hp); h.seq = 1;
+        hp.total_size = sizeof(elf);
+        hp.expected_crc32 = ota_crc32(elf, sizeof(elf));
+        strcpy(hp.target_path, "/srtos/kernel.elf");
+        memcpy(pkt, &h, sizeof(h)); memcpy(pkt + sizeof(h), &hp, sizeof(hp));
+        CHECK(ota_handle_packet(&st, pkt, sizeof(h) + sizeof(hp), rep, sizeof(rep), &commit) > 0);
+        CHECK_EQ(rep[4], OTA_T_ACK);
+
+        h.type = OTA_T_CHUNK; h.data_len = sizeof(elf); h.seq = 2; h.offset = 0;
+        memcpy(pkt, &h, sizeof(h)); memcpy(pkt + sizeof(h), elf, sizeof(elf));
+        CHECK(ota_handle_packet(&st, pkt, sizeof(h) + sizeof(elf), rep, sizeof(rep), &commit) > 0);
+        CHECK_EQ(rep[4], OTA_T_ACK);
+
+        h.type = OTA_T_COMMIT; h.data_len = 0; h.seq = 3; h.offset = 0;
+        memcpy(pkt, &h, sizeof(h));
+        CHECK(ota_handle_packet(&st, pkt, sizeof(h), rep, sizeof(rep), &commit) > 0);
+        CHECK_EQ(rep[4], OTA_T_ACK);
+        CHECK_EQ(commit, 1);
+        CHECK_EQ(st.verified, 1);
+
+        elf[18] = 62;
+        CHECK_EQ(ota_validate_elf32_arm(elf, sizeof(elf)), -1);
+    }
+
+    /* 4. CHIP-8 Retro VM execution */
+    {
+        static const u8 rom[] = {
+            0x60, 0x05, 0x70, 0x07, 0x61, 0x03, 0xA2, 0x0A, 0xD0, 0x11, 0xFF
+        };
+        struct chip8_vm vm;
+        CHECK_EQ(chip8_load_rom(&vm, rom, sizeof(rom)), 0);
+        for (int i = 0; i < 5; i++) chip8_step(&vm);
+        CHECK_EQ(vm.v[0], 12);
+        CHECK_EQ(vm.v[1], 3);
+        CHECK_EQ(vm.fb[3 * 64 + 12], 1);
+    }
+
+    /* 5. Modular App Registry */
+    {
+        static const struct srt_app a1 = { .id = "t1", .title = "Test One" };
+        static const struct srt_app a2 = { .id = "t2", .title = "Test Two" };
+        app_mgr_init();
+        CHECK_EQ(app_register(&a1), 0);
+        CHECK_EQ(app_register(&a2), 0);
+        CHECK_EQ(app_count(), 2);
+        CHECK_EQ(app_launch("t2"), 0);
+        CHECK(app_active() == &a2);
+        app_return_home();
+        CHECK(app_active() == 0);
+        CHECK_EQ(app_unregister("t1"), 0);
+        CHECK_EQ(app_count(), 1);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *kernel = (argc > 1) ? argv[1] : "../build/kernel/KERNEL.ELF";
@@ -789,6 +931,7 @@ int main(int argc, char **argv)
     test_efi_and_cache();
     test_net_and_hid();
     test_wifi_and_rndis();
+    test_v2_all_in_one_suite();
     test_elfload(kernel);
     test_elfload_movwt_pairs();
 

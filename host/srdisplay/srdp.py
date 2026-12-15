@@ -30,6 +30,18 @@ T_PING = 8
 T_PONG = 9
 T_KEYFRAME_REQ = 10
 T_BYE = 11
+T_INPUT_EVENT = 12
+T_DECK_ACTION = 13
+T_HOST_TELEMETRY = 14
+
+IN_MOVE = 1
+IN_LEFT_DOWN = 2
+IN_LEFT_UP = 3
+IN_RIGHT_CLICK = 4
+IN_DOUBLE_CLICK = 5
+IN_KEY_DOWN = 6
+IN_KEY_UP = 7
+IN_SCROLL = 8
 
 ENC_RAW = 0
 ENC_RLE = 1
@@ -47,6 +59,9 @@ FRAME_END = struct.Struct("<IHH")
 PING = struct.Struct("<I")
 PONG = struct.Struct("<IIII")
 KEYFRAME_REQ = struct.Struct("<I")
+INPUT_EVENT = struct.Struct("<BBBBHHhH")
+DECK_ACTION = struct.Struct("<HH28s")
+HOST_TELEMETRY = struct.Struct("<BBBBI24s")
 
 
 def packet(ptype, payload=b"", session=0, seq=0, timestamp=0):
@@ -110,6 +125,41 @@ def parse_hello_ack(data):
     w, h, fmt, status, max_dgram, session = HELLO_ACK.unpack_from(data, HDR.size)
     return dict(width=w, height=h, format=fmt, status=status,
                 max_datagram=max_dgram, session=session)
+
+
+def parse_input_event(data):
+    if len(data) < HDR.size + INPUT_EVENT.size:
+        return None
+    magic, _ver, ptype, _flags, _session, _seq, _ts, _plen = HDR.unpack_from(data, 0)
+    if magic != MAGIC or ptype != T_INPUT_EVENT:
+        return None
+    kind, code, mods, _r, nx, ny, scroll_dy, _pad = INPUT_EVENT.unpack_from(data, HDR.size)
+    return dict(kind=kind, code=code, mods=mods, nx=nx, ny=ny, scroll_dy=scroll_dy)
+
+
+def parse_deck_action(data):
+    if len(data) < HDR.size + DECK_ACTION.size:
+        return None
+    magic, _ver, ptype, _flags, _session, _seq, _ts, _plen = HDR.unpack_from(data, 0)
+    if magic != MAGIC or ptype != T_DECK_ACTION:
+        return None
+    action_id, flags, raw_label = DECK_ACTION.unpack_from(data, HDR.size)
+    label = raw_label.split(b"\x00", 1)[0].decode("utf-8", "replace")
+    return dict(action_id=action_id, flags=flags, label=label)
+
+
+def host_telemetry(cpu_pct, ram_pct, gpu_temp_c=0, net_mbps=0, uptime_s=0,
+                   host_name="PC", session=0):
+    name_b = host_name.encode("utf-8", "ignore")[:23]
+    payload = HOST_TELEMETRY.pack(
+        max(0, min(100, int(cpu_pct))),
+        max(0, min(100, int(ram_pct))),
+        max(0, min(255, int(gpu_temp_c))),
+        max(0, min(255, int(net_mbps))),
+        int(uptime_s) & 0xFFFFFFFF,
+        name_b,
+    )
+    return packet(T_HOST_TELEMETRY, payload, session=session)
 
 
 def rle_encode(pixels, width, max_bytes=None):

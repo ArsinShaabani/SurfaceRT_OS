@@ -273,9 +273,19 @@ static inline int tegra_i2c_clk_id(int bus)
 #define DC_WIN_BUF_ADDR              0x800
 
 /* ------------------------------------------------------------------ USB ---- */
-#define TEGRA_USB_BASE(n)    (0x7D000000u + (u32)(n) * 0x4000u)
-#define TEGRA_XUSB_BASE      0x70090000u
-#define TEGRA_USB_CAP_OFFSET 0x100u
+#define TEGRA_USB_BASE(n)         (0x7D000000u + (u32)(n) * 0x4000u)
+#define TEGRA_XUSB_BASE           0x70090000u
+#define TEGRA_XUSB_PADCTL_BASE    0x7009F000u /* TRM p.24 / p.1649 */
+#define XUSB_PADCTL_USB2_PAD_MUX  0x04u       /* bits [3:0]: 0=SNPS(EHCI), 1=XUSB */
+#define TEGRA_USB_CAP_OFFSET      0x100u
+
+/* ------------------------------------------- Tegra 4 TRM Verified Blocks --- */
+#define TEGRA_HOST1X_BASE         0x54000000u /* TRM p.20 */
+#define TEGRA_GR2D_BASE           0x54140000u /* TRM p.20, Ch.14 */
+#define TEGRA_HDMI_BASE           0x54280000u /* TRM p.20, Ch.28 */
+#define TEGRA_FLOW_CTRL_BASE      0x60007000u /* TRM p.20, Ch.19 */
+#define TEGRA_AHUB_BASE           0x70080000u /* TRM p.24, Ch.24 */
+#define TEGRA_SOC_THERM_BASE      0x70014000u /* TRM p.24, Ch.40 */
 
 /* EHCI operational register offsets (relative to OP base = CAP + caplen) */
 #define EHCI_USBCMD          0x00

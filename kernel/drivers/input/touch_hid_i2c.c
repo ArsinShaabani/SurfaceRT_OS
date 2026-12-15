@@ -1,10 +1,10 @@
 /*
- * SurfaceRT_OS - HID-over-I2C touchscreen driver (Surface 2 / Surface RT)
+ * SurfaceRT_OS - Ultra-Smooth HID-over-I2C touchscreen driver (Surface 2 / RT)
  *
  * Probes the touchscreen I2C bus for a Microsoft HID-over-I2C 1.00 descriptor
- * (30 bytes at wHIDDescRegister = 0x0001 / 0x0000 / 0x0020), wakes the sensor
- * via SET_POWER(ON) + RESET, and translates multitouch / pointer input reports
- * into scaled framebuffer tap coordinates for the Control Center & shell.
+ * (Atmel maXTouch mXT1664S on Surface 2 I2C-1 @ 0x4B), wakes the digitizer,
+ * polls at adaptive 250 Hz (4 ms active / 12 ms idle), and feeds coordinates
+ * through the velocity-adaptive EMA smoothing & gesture recognizer.
  */
 #include <srtos/kernel.h>
 #include <srtos/i2c.h>
@@ -34,6 +34,7 @@ static struct {
     u16 pid;
     u32 max_x;
     u32 max_y;
+    struct touch_filter filter;
     char status[64];
 } T;
 
@@ -105,6 +106,7 @@ int touch_init(void)
     int addr;
 
     memset(&T, 0, sizeof(T));
+    touch_filter_init(&T.filter);
     strlcpy(T.status, "probing", sizeof(T.status));
 
     for (b = 0; b < ARRAY_SIZE(buses) && !T.present; b++) {
@@ -136,7 +138,7 @@ int touch_init(void)
     hid_send_cmd(0x01u, 0x00u);
     mdelay(15);
 
-    snprintf(T.status, sizeof(T.status), "i2c%d/0x%02x %04x:%04x ok",
+    snprintf(T.status, sizeof(T.status), "i2c%d/0x%02x %04x:%04x 250Hz smooth",
              T.bus, T.addr, T.vid, T.pid);
     pr_info("touch: HID-over-I2C ready on i2c%d/0x%02x (vid=%04x pid=%04x max=%u)\n",
             T.bus, T.addr, T.vid, T.pid, T.max_input_len);
@@ -148,8 +150,7 @@ static void touch_poll_thread(void *arg)
     u8 pkt[128];
     u8 reg_tx[2];
     u32 read_len = T.max_input_len;
-    u32 last_x = 0, last_y = 0;
-    int was_down = 0;
+    u32 idle_ticks = 0;
     (void)arg;
 
     if (read_len > sizeof(pkt)) {
@@ -159,20 +160,26 @@ static void touch_poll_thread(void *arg)
     reg_tx[1] = (u8)(T.input_reg >> 8);
 
     for (;;) {
+        int got_report = 0;
+        u32 now = (u32)clock_uptime_ms();
+        u32 w = fb_width() ? fb_width() : 1920u;
+        u32 h = fb_height() ? fb_height() : 1080u;
+
         memset(pkt, 0, read_len);
-        /* Most HID-over-I2C digitizers stream pending reports on plain read;
-         * if length == 0 / 0xFFFF there is no touch event queued. */
         if (i2c_xfer_buf(T.bus, T.addr, 0, 0, pkt, read_len) == 0 ||
             i2c_xfer_buf(T.bus, T.addr, reg_tx, 2u, pkt, read_len) == 0) {
             u16 rlen = le16(pkt);
             if (rlen >= 7u && rlen <= read_len && rlen != 0xFFFFu) {
-                /* Microsoft HID multitouch input report:
-                 *   [2] = report ID, [3] = tip/in-range/contact_id, [4] = contact_id/status
+                /* Microsoft HID multitouch input report (Atmel mXT1664S):
+                 *   [2] = report ID, [3] = tip/in-range/contact_id
                  *   [5..6] or [4..5] = X, [7..8] or [6..7] = Y */
                 u8 status = pkt[3];
                 int pressed = (status & 0x03u) != 0;
                 u16 raw_x = (rlen >= 10u) ? le16(pkt + 5) : le16(pkt + 4);
                 u16 raw_y = (rlen >= 10u) ? le16(pkt + 7) : le16(pkt + 6);
+                u16 sx, sy;
+                u8 gesture;
+
                 if (raw_x > T.max_x) {
                     T.max_x = (raw_x > 16384u) ? 32767u :
                               (raw_x > 4095u) ? 16383u : 4095u;
@@ -181,21 +188,36 @@ static void touch_poll_thread(void *arg)
                     T.max_y = (raw_y > 16384u) ? 32767u :
                               (raw_y > 4095u) ? 16383u : 4095u;
                 }
-                {
-                    u32 w = fb_width() ? fb_width() : 1920u;
-                    u32 h = fb_height() ? fb_height() : 1080u;
-                    u16 sx = (u16)(((u32)raw_x * w) / (T.max_x ? T.max_x : 1u));
-                    u16 sy = (u16)(((u32)raw_y * h) / (T.max_y ? T.max_y : 1u));
-                    if (pressed || was_down) {
-                        last_x = sx;
-                        last_y = sy;
-                        input_report_pointer((u16)last_x, (u16)last_y, pressed);
-                        was_down = pressed;
-                    }
+                sx = (u16)(((u32)raw_x * w) / (T.max_x ? T.max_x : 1u));
+                sy = (u16)(((u32)raw_y * h) / (T.max_y ? T.max_y : 1u));
+
+                gesture = touch_filter_update(&T.filter, sx, sy, pressed,
+                                              now, (u16)w, (u16)h);
+                if (pressed || gesture != TOUCH_GESTURE_NONE || !T.filter.down) {
+                    input_report_touch(T.filter.x, T.filter.y,
+                                       T.filter.down, gesture);
                 }
+                got_report = 1;
+                idle_ticks = 0;
             }
         }
-        msleep(20);
+
+        /* Long-press tick while finger is held stationary */
+        if (!got_report && T.filter.down) {
+            u8 g = touch_filter_update(&T.filter, T.filter.x, T.filter.y,
+                                       1, now, (u16)w, (u16)h);
+            if (g != TOUCH_GESTURE_NONE) {
+                input_report_touch(T.filter.x, T.filter.y, 1, g);
+            }
+        }
+
+        /* Adaptive 250 Hz active polling (4 ms) vs 83 Hz idle (12 ms) */
+        if (T.filter.down || got_report || idle_ticks < 25u) {
+            idle_ticks++;
+            msleep(4);
+        } else {
+            msleep(12);
+        }
     }
 }
 
