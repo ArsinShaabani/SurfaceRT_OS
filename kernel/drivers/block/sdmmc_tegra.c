@@ -206,9 +206,11 @@ static int mmc_pio_cmd(struct sdmmc_host *h, u16 cmd_idx, u32 arg, u32 blocks,
             if (mmc_rd16(h, SDHCI_NORMAL_INT_STATUS) & BIT(15)) {
                 mmc_wr16(h, SDHCI_ERROR_INT_STATUS, 0xFFFFu);
                 mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, 0xFFFFu);
+                mmc_wr8(h, SDHCI_SOFTWARE_RESET, 0x06u); /* reset CMD+DAT */
                 return -1;
             }
             if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
+                mmc_wr8(h, SDHCI_SOFTWARE_RESET, 0x06u);
                 return -1;
             }
         }
@@ -423,15 +425,17 @@ static int sdmmc_bd_write(struct block_device *bd, u64 lba, u32 count,
         pr_warn("%s: write blocked in safe mode\n", h->name);
         return -1;
     }
+    /* Use single-block CMD24 writes for maximum eMMC stability on Tegra 4
+     * (avoids CMD25/CMD12 multi-block busy-state hangs). */
     while (count) {
-        u32 n = count > MAX_BLOCKS_PER_XFER ? MAX_BLOCKS_PER_XFER : count;
         u32 addr = h->high_capacity ? (u32)lba : (u32)(lba * 512u);
-        if (mmc_pio_transfer(h, addr, n, (void *)p, 1) != 0) {
+        if (mmc_pio_transfer(h, addr, 1u, (void *)p, 1) != 0) {
+            mmc_wr8(h, SDHCI_SOFTWARE_RESET, 0x06u);
             return -1;
         }
-        lba += n;
-        count -= n;
-        p += n * 512u;
+        lba += 1u;
+        count -= 1u;
+        p += 512u;
     }
     return 0;
 }

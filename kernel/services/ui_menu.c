@@ -196,7 +196,15 @@ void app_wifi_register(void) { app_register(&g_app_wifi); }
 
 /* ------------------------------------- Built-in App: System & Power --- */
 static int g_wipe_confirm; /* 0=none, 1=armed quick, 2=armed full */
-static char g_sys_status[96] = "Ready (use Restore Windows Boot or Zero eMMC below)";
+static int g_sys_sel;      /* 0..6 physical-button highlighted action */
+static char g_sys_status[96] = "Use Vol-Up/Down + Win Key (or Touch) to pick an action";
+
+static void sys_show_busy(const char *txt)
+{
+    if (!fb_available()) return;
+    fb_draw_round_card(36, 476, 680, 44, 10, 0x00FFDD00, 0x002A2208, 0x001A1404);
+    fb_draw_text(54, 490, txt, 0x00FFEE60, 0, 2);
+}
 
 int sys_restore_windows_boot(char *msg, size_t cap)
 {
@@ -205,6 +213,7 @@ int sys_restore_windows_boot(char *msg, size_t cap)
     const u32 max_sz = 2u * 1024u * 1024u;
     int rc;
 
+    sys_show_busy("Restoring Windows bootmgfw.efi... please wait");
     buf = (u8 *)pmm_alloc_pages(max_sz / PAGE_SIZE);
     if (!buf) {
         if (msg) strlcpy(msg, "Out of memory reading bootmgfw-windows.efi", cap);
@@ -213,7 +222,6 @@ int sys_restore_windows_boot(char *msg, size_t cap)
     rc = vfs_read_file("/efi/microsoft/boot/bootmgfw-windows.efi", buf, max_sz, &len);
     if (rc != 0 || len < 32768u || buf[0] != 'M' || buf[1] != 'Z') {
         pmm_free_pages(buf, max_sz / PAGE_SIZE);
-        /* Still switch default boot target to windows as fallback */
         (void)vfs_write_file("/srtos/default", "windows", 7);
         if (msg) strlcpy(msg, "No bootmgfw-windows.efi backup found; set default=windows", cap);
         return -1;
@@ -235,7 +243,7 @@ int sys_restore_windows_boot(char *msg, size_t cap)
 int sys_wipe_emmc(int full_zero, char *msg, size_t cap)
 {
     struct block_device *bd = block_get("mmcblk0");
-    const u32 chunk_secs = 128u; /* 64 KiB per write */
+    const u32 chunk_secs = 32u; /* 16 KiB chunks for smooth UI updates */
     u8 *zeros;
     u64 lba, total;
 
@@ -254,19 +262,22 @@ int sys_wipe_emmc(int full_zero, char *msg, size_t cap)
 
     total = bd->block_count;
     if (!full_zero) {
-        /* Quick Zero: wipe first 4096 sectors (2 MiB: MBR + Primary GPT + ESP header)
-         * and last 128 sectors (Backup GPT) - instant & ready for clean BMR USB! */
-        u64 head_secs = total < 4096ull ? total : 4096ull;
-        for (lba = 0; lba < head_secs; lba += chunk_secs) {
-            u32 n = (u32)((head_secs - lba > chunk_secs) ? chunk_secs : (head_secs - lba));
-            if (bd->write(bd, lba, n, zeros) != 0) {
-                pmm_free_pages(zeros, (chunk_secs * 512u) / PAGE_SIZE);
-                if (msg) strlcpy(msg, "eMMC write error (is Safe Mode RO active?)", cap);
-                return -1;
-            }
+        /* Quick Zero: wipe LBA 0..33 (MBR + Primary GPT + all 128 entries)
+         * and last 33 sectors (Backup GPT) - completes in < 0.5 seconds! */
+        u32 head_secs = total < 34ull ? (u32)total : 34u;
+        sys_show_busy("Quick Zero: wiping Primary MBR/GPT (34 sectors)...");
+        if (bd->write(bd, 0, head_secs > chunk_secs ? chunk_secs : head_secs, zeros) != 0) {
+            pmm_free_pages(zeros, (chunk_secs * 512u) / PAGE_SIZE);
+            if (msg) strlcpy(msg, "eMMC write error on Primary GPT (check Safe Mode)", cap);
+            return -1;
         }
-        if (total > 128ull) {
-            (void)bd->write(bd, total - 128ull, 128u, zeros);
+        if (head_secs > chunk_secs) {
+            (void)bd->write(bd, chunk_secs, head_secs - chunk_secs, zeros);
+        }
+        if (total > 33ull) {
+            sys_show_busy("Quick Zero: wiping Backup GPT (33 sectors)...");
+            (void)bd->write(bd, total - 33ull, 32u, zeros);
+            (void)bd->write(bd, total - 1ull, 1u, zeros);
         }
         if (bd->flush) (void)bd->flush(bd);
         pmm_free_pages(zeros, (chunk_secs * 512u) / PAGE_SIZE);
@@ -354,42 +365,92 @@ static void sys_draw(void)
     fb_draw_bar(36, 114, 480, 30, fb_get_backlight(), 0x003498DB, 0x00162432);
 
     snprintf(line, sizeof(line), "DUAL-BOOT NEXT TARGET: %s (TAP TO TOGGLE)", boot_target);
-    fb_draw_round_card(36, 162, 560, 50, 10, 0x003498DB, 0x00162E48, 0x000F1E30);
+    fb_draw_round_card(36, 162, 560, 50, 10,
+                       g_sys_sel == 0 ? 0x00FFFFFF : 0x003498DB,
+                       0x00162E48, 0x000F1E30);
     fb_draw_text(56, 179, line, 0x00FFFFFF, 0, 2);
 
-    fb_draw_round_card(36, 224, 270, 50, 10, 0x001ABC9C, 0x0012302C, 0x000B1E1C);
+    fb_draw_round_card(36, 224, 270, 50, 10,
+                       g_sys_sel == 1 ? 0x00FFFFFF : 0x001ABC9C,
+                       0x0012302C, 0x000B1E1C);
     fb_draw_text(56, 241, "OPEN SHELL CONSOLE", 0x00FFFFFF, 0, 2);
 
-    fb_draw_round_card(326, 224, 270, 50, 10, 0x002ECC71, 0x00143824, 0x000C2418);
+    fb_draw_round_card(326, 224, 270, 50, 10,
+                       g_sys_sel == 2 ? 0x00FFFFFF : 0x002ECC71,
+                       0x00143824, 0x000C2418);
     fb_draw_text(342, 241, "RESTORE WINDOWS BOOT", 0x00FFFFFF, 0, 2);
 
     /* eMMC Zero / Wipe Recovery Section */
-    fb_draw_text(36, 294, "DANGER ZONE — INTERNAL eMMC (mmcblk0) RECOVERY & ZERO WIPE:",
+    fb_draw_text(36, 294, "DANGER ZONE - INTERNAL eMMC (mmcblk0) RECOVERY & ZERO WIPE:",
                  0x00FF9070, 0, 2);
 
     fb_draw_round_card(36, 326, 440, 54, 10,
-                       g_wipe_confirm == 1 ? 0x00FFDD00 : 0x00E67E22,
+                       g_sys_sel == 3 ? 0x00FFFFFF : (g_wipe_confirm == 1 ? 0x00FFDD00 : 0x00E67E22),
                        g_wipe_confirm == 1 ? 0x00483408 : 0x00342010,
                        0x00201208);
     fb_draw_text(54, 344,
-                 g_wipe_confirm == 1 ? "CONFIRM QUICK ZERO eMMC? TAP AGAIN!"
+                 g_wipe_confirm == 1 ? "CONFIRM QUICK ZERO eMMC? PRESS AGAIN!"
                                      : "QUICK ZERO eMMC (CLEAR GPT/MBR - 1s)",
                  0x00FFFFFF, 0, 2);
 
     fb_draw_round_card(494, 326, 440, 54, 10,
-                       g_wipe_confirm == 2 ? 0x00FF3030 : 0x00C0392B,
+                       g_sys_sel == 4 ? 0x00FFFFFF : (g_wipe_confirm == 2 ? 0x00FF3030 : 0x00C0392B),
                        g_wipe_confirm == 2 ? 0x00520E0E : 0x00361414,
                        0x00200A0A);
     fb_draw_text(512, 344,
-                 g_wipe_confirm == 2 ? "CONFIRM FULL ZERO eMMC? TAP AGAIN!"
+                 g_wipe_confirm == 2 ? "CONFIRM FULL ZERO eMMC? PRESS AGAIN!"
                                      : "FULL ZERO eMMC (WIPE ENTIRE DISK)",
                  0x00FFFFFF, 0, 2);
 
-    fb_draw_round_card(36, 404, 270, 54, 10, 0x00E67E22, 0x00342010, 0x00201208);
+    fb_draw_round_card(36, 404, 270, 54, 10,
+                       g_sys_sel == 5 ? 0x00FFFFFF : 0x00E67E22,
+                       0x00342010, 0x00201208);
     fb_draw_text(90, 422, "REBOOT TABLET", 0x00FFFFFF, 0, 2);
 
-    fb_draw_round_card(326, 404, 270, 54, 10, 0x00E74C3C, 0x00361414, 0x00200A0A);
+    fb_draw_round_card(326, 404, 270, 54, 10,
+                       g_sys_sel == 6 ? 0x00FFFFFF : 0x00E74C3C,
+                       0x00361414, 0x00200A0A);
     fb_draw_text(380, 422, "POWER OFF", 0x00FFFFFF, 0, 2);
+}
+
+static void sys_exec_sel(int idx)
+{
+    if (idx == 0) {
+        g_wipe_confirm = 0;
+        toggle_boot_target();
+    } else if (idx == 1) {
+        g_wipe_confirm = 0;
+        app_return_home();
+        g_menu_open = 0;
+        fb_console_set_enabled(1);
+        fb_console_clear();
+        printk("SurfaceRT_OS shell console active. Type 'menu' to return.\n");
+        return;
+    } else if (idx == 2) {
+        g_wipe_confirm = 0;
+        (void)sys_restore_windows_boot(g_sys_status, sizeof(g_sys_status));
+    } else if (idx == 3) {
+        if (g_wipe_confirm == 1) {
+            g_wipe_confirm = 0;
+            (void)sys_wipe_emmc(0, g_sys_status, sizeof(g_sys_status));
+        } else {
+            g_wipe_confirm = 1;
+            strlcpy(g_sys_status, "WARNING: Press QUICK ZERO again to wipe eMMC GPT/MBR!", sizeof(g_sys_status));
+        }
+    } else if (idx == 4) {
+        if (g_wipe_confirm == 2) {
+            g_wipe_confirm = 0;
+            (void)sys_wipe_emmc(1, g_sys_status, sizeof(g_sys_status));
+        } else {
+            g_wipe_confirm = 2;
+            strlcpy(g_sys_status, "WARNING: Press FULL ZERO again to zero ENTIRE eMMC!", sizeof(g_sys_status));
+        }
+    } else if (idx == 5) {
+        reboot_now();
+    } else if (idx == 6) {
+        poweroff_now();
+    }
+    app_request_redraw();
 }
 
 static void sys_touch(u16 x, u16 y, int pressed, u8 gesture)
@@ -452,9 +513,15 @@ static void sys_touch(u16 x, u16 y, int pressed, u8 gesture)
 
 static void sys_button(u8 hw_btn)
 {
-    if (hw_btn == HW_BTN_VOL_UP) reboot_now();
-    else if (hw_btn == HW_BTN_VOL_DOWN) poweroff_now();
-    else if (hw_btn == HW_BTN_WINDOWS) app_return_home();
+    if (hw_btn == HW_BTN_VOL_UP) {
+        g_sys_sel = (g_sys_sel + 6) % 7;
+        app_request_redraw();
+    } else if (hw_btn == HW_BTN_VOL_DOWN) {
+        g_sys_sel = (g_sys_sel + 1) % 7;
+        app_request_redraw();
+    } else if (hw_btn == HW_BTN_WINDOWS) {
+        sys_exec_sel(g_sys_sel);
+    }
 }
 
 static const struct srt_app g_app_sys = {
