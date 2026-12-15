@@ -553,6 +553,33 @@ static int cmd_platform(int argc, char **argv)
     return 0;
 }
 
+static int cmd_restorewin(int argc, char **argv)
+{
+    extern int sys_restore_windows_boot(char *msg, size_t cap);
+    char msg[112];
+    int rc;
+    (void)argc; (void)argv;
+    rc = sys_restore_windows_boot(msg, sizeof(msg));
+    printk("%s\n", msg);
+    return rc;
+}
+
+static int cmd_wipeemmc(int argc, char **argv)
+{
+    extern int sys_wipe_emmc(int full_zero, char *msg, size_t cap);
+    char msg[112];
+    int full = 0, rc;
+    if (argc < 2 || (strcmp(argv[1], "quick") != 0 && strcmp(argv[1], "full") != 0)) {
+        printk("usage: wipeemmc quick   (clear MBR + primary/backup GPT in 1s)\n");
+        printk("       wipeemmc full    (zero EVERY sector of internal eMMC)\n");
+        return -1;
+    }
+    full = (strcmp(argv[1], "full") == 0);
+    rc = sys_wipe_emmc(full, msg, sizeof(msg));
+    printk("%s\n", msg);
+    return rc;
+}
+
 #define CMD(name, help) { #name, help, cmd_##name }
 
 const struct command __shell_commands_start[] __section(".shell_cmds") = {
@@ -585,6 +612,8 @@ const struct command __shell_commands_start[] __section(".shell_cmds") = {
     CMD(log,       "get/set the log level"),
     CMD(drivers,   "driver and mmu summary"),
     CMD(install,   "install SRTOS to the internal eMMC"),
+    CMD(restorewin,"restore original Windows RT bootmgfw.efi on eMMC"),
+    CMD(wipeemmc,  "zero internal eMMC (wipeemmc quick | wipeemmc full)"),
     CMD(boot,      "choose the next boot target (srtos|windows)"),
     CMD(clock,     "timers and uptime"),
     CMD(platform,  "platform summary"),
