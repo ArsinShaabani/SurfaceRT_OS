@@ -840,6 +840,53 @@ static void test_v2_all_in_one_suite(void)
         CHECK(sy >= 90 && sy <= 130);  /* ~10% of 1080 */
     }
 
+    /* 1c. Real HID Report Descriptor parser (Windows 8 multitouch report) */
+    {
+        static const u8 sample_rdesc[] = {
+            0x05, 0x0D,       /* Usage Page (Digitizers) */
+            0x09, 0x04,       /* Usage (Touch Screen) */
+            0xA1, 0x01,       /* Collection (Application) */
+            0x85, 0x04,       /*   Report ID (4) */
+            0x09, 0x22,       /*   Usage (Finger) */
+            0xA1, 0x02,       /*   Collection (Logical) */
+            0x09, 0x42,       /*     Usage (Tip Switch) */
+            0x15, 0x00,       /*     Logical Min (0) */
+            0x25, 0x01,       /*     Logical Max (1) */
+            0x75, 0x01,       /*     Report Size (1) */
+            0x95, 0x01,       /*     Report Count (1) */
+            0x81, 0x02,       /*     Input (Data,Var,Abs) -> bit 8 */
+            0x75, 0x07,       /*     Report Size (7) */
+            0x95, 0x01,       /*     Report Count (1) */
+            0x81, 0x03,       /*     Input (Const) -> bits 9..15 */
+            0x09, 0x51,       /*     Usage (Contact ID) */
+            0x75, 0x08,       /*     Report Size (8) */
+            0x95, 0x01,       /*     Report Count (1) */
+            0x81, 0x02,       /*     Input (Data) -> bits 16..23 */
+            0x05, 0x01,       /*     Usage Page (Generic Desktop) */
+            0x26, 0xFF, 0x0F, /*     Logical Max (4095) */
+            0x75, 0x10,       /*     Report Size (16) */
+            0x95, 0x01,       /*     Report Count (1) */
+            0x09, 0x30,       /*     Usage (X) */
+            0x81, 0x02,       /*     Input -> bits 24..39 */
+            0x26, 0xFF, 0x0F, /*     Logical Max (4095) */
+            0x09, 0x31,       /*     Usage (Y) */
+            0x81, 0x02,       /*     Input -> bits 40..55 */
+            0xC0, 0xC0
+        };
+        struct hid_touch_layout lay;
+        /* Payload: [0]=rid(4), [1]=tip(1), [2]=cid(0), [3..4]=X(1000), [5..6]=Y(3000) */
+        const u8 rep[] = { 0x04, 0x01, 0x00, 0xE8, 0x03, 0xB8, 0x0B };
+        CHECK_EQ(hid_parse_touch_report_desc(sample_rdesc, sizeof(sample_rdesc), &lay), 0);
+        CHECK_EQ(lay.report_id, 4);
+        CHECK_EQ(lay.tip_bit, 8);
+        CHECK_EQ(lay.x_bit, 24);
+        CHECK_EQ(lay.y_bit, 40);
+        CHECK_EQ(lay.x_max, 4095u);
+        CHECK_EQ(hid_extract_bits(rep, sizeof(rep), lay.tip_bit, 1), 1u);
+        CHECK_EQ(hid_extract_bits(rep, sizeof(rep), lay.x_bit, lay.x_bits), 1000u);
+        CHECK_EQ(hid_extract_bits(rep, sizeof(rep), lay.y_bit, lay.y_bits), 3000u);
+    }
+
     /* 2. SRDP Touch-Back, Stream Deck & Host Telemetry codecs */
     {
         struct srdp_input_event in;

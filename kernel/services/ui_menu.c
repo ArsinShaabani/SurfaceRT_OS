@@ -447,6 +447,9 @@ static void draw_home_launcher(void)
 static void draw_current_screen(void)
 {
     const struct srt_app *act = app_active();
+    u16 mx = 0, my = 0;
+    u8 mb = 0;
+    int mact = 0;
     if (!g_menu_open) {
         return;
     }
@@ -456,11 +459,16 @@ static void draw_current_screen(void)
     } else {
         draw_home_launcher();
     }
+    input_get_mouse_state(&mx, &my, &mb, &mact);
+    if (mact) {
+        fb_draw_cursor(mx, my);
+    }
 }
 
 void ui_menu_thread(void *arg)
 {
     int prev_up = 0, prev_dn = 0, prev_win = 0;
+    int prev_mouse_down = 0;
     struct input_event ev;
     (void)arg;
 
@@ -537,23 +545,32 @@ void ui_menu_thread(void *arg)
         prev_dn = dn;
         prev_win = win;
 
-        /* Smooth touch & keyboard input queue */
+        /* Smooth touch, USB mouse & keyboard input queue */
         while (input_poll(&ev)) {
             act = app_active();
             if (ev.type == INPUT_TOUCH || ev.type == INPUT_POINTER_MOVE) {
-                int pressed = (ev.type == INPUT_TOUCH) ? ev.pressed : (ev.code != 0);
-                u8 gesture = (ev.type == INPUT_TOUCH) ? ev.code : TOUCH_GESTURE_NONE;
+                int is_mouse = (ev.type == INPUT_POINTER_MOVE);
+                int pressed = is_mouse ? (ev.pressed != 0) : (ev.pressed != 0);
+                int is_click_release = is_mouse ? (!pressed && prev_mouse_down) : (!pressed);
+                u8 gesture = is_mouse
+                             ? (ev.mods ? TOUCH_GESTURE_LONG_PRESS
+                                : (is_click_release ? TOUCH_GESTURE_TAP : TOUCH_GESTURE_NONE))
+                             : ev.code;
+                if (is_mouse) {
+                    prev_mouse_down = pressed;
+                    app_request_redraw();
+                }
                 if (!g_menu_open) {
-                    if (!pressed) {
+                    if (is_click_release) {
                         g_menu_open = 1;
                         app_return_home();
                     }
                 } else if (act) {
-                    if (act->on_touch) {
+                    if (act->on_touch && (!is_mouse || pressed || is_click_release || ev.mods)) {
                         act->on_touch(ev.x, ev.y, pressed, gesture);
                     }
                 } else if (pressed) {
-                    /* Live touch drag on bottom brightness bar */
+                    /* Live touch/mouse drag on bottom brightness bar */
                     u32 dy = fb_height() > 80 ? fb_height() - 62 : 0;
                     if (dy && ui_hit_rect(ev.x, ev.y, 24, dy + 18, 220, 36)) {
                         int pct = (int)(((u32)(ev.x - 24) * 100u) / 220u);
@@ -562,7 +579,7 @@ void ui_menu_thread(void *arg)
                         fb_set_backlight(pct);
                         app_request_redraw();
                     }
-                } else if (!pressed) {
+                } else if (is_click_release) {
                     u32 w = fb_width(), h = fb_height();
                     u32 dy = h > 80 ? h - 62 : 0;
                     /* Top-right Theme Switcher pill */
@@ -599,7 +616,9 @@ void ui_menu_thread(void *arg)
                 }
             } else if (ev.type == INPUT_KEY && g_menu_open) {
                 act = app_active();
-                if (act && act->on_key) {
+                if (act && ev.code == 0x29u && ev.pressed) { /* ESC returns home */
+                    app_return_home();
+                } else if (act && act->on_key) {
                     act->on_key(ev.code, ev.mods,
                                 input_hid_translate(ev.code, ev.mods), ev.pressed);
                 } else if (ev.pressed) {
@@ -612,6 +631,15 @@ void ui_menu_thread(void *arg)
                         app_request_redraw();
                     } else if (ev.code == 0x50u && cnt > 0) { /* Left */
                         g_sel = (g_sel + cnt - 1) % cnt;
+                        app_request_redraw();
+                    } else if (ev.code == 0x51u && cnt > 0) { /* Down */
+                        g_sel = (g_sel + 4) % cnt;
+                        app_request_redraw();
+                    } else if (ev.code == 0x52u && cnt > 0) { /* Up */
+                        g_sel = (g_sel + cnt - (cnt >= 4 ? 4 : 1)) % cnt;
+                        app_request_redraw();
+                    } else if (ev.code == 0x2Bu) { /* Tab = switch theme */
+                        g_theme_idx = (g_theme_idx + 1) & 3;
                         app_request_redraw();
                     }
                 }

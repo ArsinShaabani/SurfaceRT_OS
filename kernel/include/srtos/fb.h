@@ -46,6 +46,7 @@ void fb_fill_round_rect(u32 x, u32 y, u32 w, u32 h, u32 r, u32 argb);
 void fb_draw_round_card(u32 x, u32 y, u32 w, u32 h, u32 r,
                         u32 border, u32 top_fill, u32 bot_fill);
 void fb_draw_icon(u32 x, u32 y, u32 size, const char *badge, u32 accent);
+void fb_draw_cursor(u32 x, u32 y);
 int fb_set_backlight(int percent);
 int fb_get_backlight(void);
 

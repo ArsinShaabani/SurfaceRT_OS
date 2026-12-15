@@ -57,6 +57,172 @@ char input_hid_translate(u8 hid_usage, u8 mods)
 
 static inline s32 iabs32(s32 v) { return v < 0 ? -v : v; }
 
+/* ------------------------------------ HID Report Descriptor Touch Parser -- */
+u32 hid_extract_bits(const u8 *buf, u32 buf_len, u16 bit_off, u16 bit_len)
+{
+    u32 val = 0;
+    u16 i;
+    if (!buf || !bit_len || bit_len > 32u) {
+        return 0;
+    }
+    for (i = 0; i < bit_len; i++) {
+        u32 bi = (u32)(bit_off + i);
+        u32 byte_idx = bi >> 3;
+        u32 bit_idx = bi & 7u;
+        if (byte_idx >= buf_len) {
+            break;
+        }
+        if (buf[byte_idx] & (1u << bit_idx)) {
+            val |= (1u << i);
+        }
+    }
+    return val;
+}
+
+/*
+ * Standard USB HID 1.11 Report Descriptor parser targeting Digitizer / Touch
+ * reports (Usage Page 0x0D Tip Switch = 0x42, Usage Page 0x01 X = 0x30, Y = 0x31).
+ * Finds exact bit offsets and Logical Minimum/Maximum directly from the hardware.
+ */
+int hid_parse_touch_report_desc(const u8 *desc, u32 len,
+                                struct hid_touch_layout *out)
+{
+    u32 pos = 0;
+    u32 usage_page = 0;
+    u32 report_size = 0;
+    u32 report_count = 0;
+    u32 log_min = 0;
+    u32 log_max = 0;
+    u8 cur_rid = 0;
+    u32 bit_off_by_id[32];
+    u32 usages[32];
+    u32 usage_pages[32];
+    u32 n_usages = 0;
+    u32 usage_min = 0, usage_max = 0;
+    int has_range = 0;
+    int got_x = 0, got_y = 0, got_tip = 0;
+    u8 touch_rid = 0;
+
+    if (!desc || !len || !out) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    memset(bit_off_by_id, 0, sizeof(bit_off_by_id));
+
+    while (pos < len) {
+        u8 b = desc[pos++];
+        u8 bsize, btype, btag;
+        u32 data = 0;
+        u8 i;
+
+        if (b == 0xFEu) { /* Long item */
+            if (pos + 2u > len) break;
+            pos += 2u + desc[pos];
+            continue;
+        }
+        bsize = b & 0x03u;
+        if (bsize == 3u) bsize = 4u;
+        btype = (b >> 2) & 0x03u;
+        btag  = (b >> 4) & 0x0Fu;
+        if (pos + bsize > len) break;
+        for (i = 0; i < bsize; i++) {
+            data |= ((u32)desc[pos + i]) << (8u * i);
+        }
+        pos += bsize;
+
+        if (btype == 1u) { /* Global item */
+            switch (btag) {
+            case 0u: usage_page = data; break;
+            case 1u: log_min = data; break;
+            case 2u: log_max = data; break;
+            case 7u: report_size = data; break;
+            case 8u:
+                cur_rid = (u8)(data & 0xFFu);
+                if (cur_rid < 32u && bit_off_by_id[cur_rid] == 0u) {
+                    bit_off_by_id[cur_rid] = 8u; /* 1 byte Report ID prefix */
+                }
+                break;
+            case 9u: report_count = data; break;
+            default: break;
+            }
+        } else if (btype == 2u) { /* Local item */
+            if (btag == 0u) { /* Usage */
+                if (n_usages < 32u) {
+                    usages[n_usages] = data & 0xFFFFu;
+                    usage_pages[n_usages] = (bsize == 4u) ? (data >> 16) : usage_page;
+                    n_usages++;
+                }
+            } else if (btag == 1u) {
+                usage_min = data; has_range = 1;
+            } else if (btag == 2u) {
+                usage_max = data; has_range = 1;
+            }
+        } else if (btype == 0u) { /* Main item */
+            if (btag == 8u) { /* Input */
+                u32 idx = cur_rid < 32u ? cur_rid : 0u;
+                u32 bit = bit_off_by_id[idx];
+                int is_const = (data & 0x01u) != 0;
+                u32 c;
+                if (!is_const && report_size > 0u) {
+                    for (c = 0; c < report_count; c++) {
+                        u32 u = 0, up = usage_page;
+                        if (c < n_usages) {
+                            u = usages[c];
+                            up = usage_pages[c];
+                        } else if (n_usages > 0) {
+                            u = usages[n_usages - 1u];
+                            up = usage_pages[n_usages - 1u];
+                        } else if (has_range) {
+                            u = usage_min + c;
+                            if (u > usage_max) u = usage_max;
+                        }
+                        /* Tip Switch: Digitizers page (0x0D), usage 0x42 */
+                        if (!got_tip && up == 0x0Du && u == 0x42u) {
+                            got_tip = 1;
+                            touch_rid = cur_rid;
+                            out->has_tip = 1;
+                            out->tip_bit = (u16)bit;
+                            out->report_id = cur_rid;
+                        }
+                        /* X: Generic Desktop (0x01), usage 0x30 */
+                        if (!got_x && up == 0x01u && u == 0x30u &&
+                            (!got_tip || cur_rid == touch_rid) &&
+                            report_size >= 8u && report_size <= 24u) {
+                            got_x = 1;
+                            out->x_bit = (u16)bit;
+                            out->x_bits = (u16)report_size;
+                            out->x_min = log_min;
+                            out->x_max = log_max ? log_max : ((1u << report_size) - 1u);
+                            if (!out->report_id) out->report_id = cur_rid;
+                        }
+                        /* Y: Generic Desktop (0x01), usage 0x31 */
+                        if (!got_y && up == 0x01u && u == 0x31u &&
+                            (!got_tip || cur_rid == touch_rid) &&
+                            report_size >= 8u && report_size <= 24u) {
+                            got_y = 1;
+                            out->y_bit = (u16)bit;
+                            out->y_bits = (u16)report_size;
+                            out->y_min = log_min;
+                            out->y_max = log_max ? log_max : ((1u << report_size) - 1u);
+                        }
+                        bit += report_size;
+                    }
+                }
+                bit_off_by_id[idx] += report_size * report_count;
+            }
+            /* Clear local items after every Main item per HID spec */
+            n_usages = 0;
+            has_range = 0;
+        }
+    }
+
+    if (got_x && got_y && out->x_bit != out->y_bit) {
+        out->valid = 1;
+        return 0;
+    }
+    return -1;
+}
+
 /* -------------------------------------------- 4-Point Touch Calibration --- */
 void touch_cal_default(struct touch_cal *c)
 {
@@ -298,12 +464,19 @@ u8 touch_filter_update(struct touch_filter *tf, u16 raw_x, u16 raw_y,
 static struct input_event queue[INPUT_QUEUE];
 static volatile u32 head, tail;
 static struct touch_state g_touch;
+static u16 g_mouse_x = 640, g_mouse_y = 360;
+static u8 g_mouse_btns;
+static int g_mouse_active;
 
 int input_init(void)
 {
     head = tail = 0;
     memset(&g_touch, 0, sizeof(g_touch));
-    pr_info("input: core ready (%d event queue, smooth touch + USB HID 0x07)\n",
+    g_mouse_x = 640;
+    g_mouse_y = 360;
+    g_mouse_btns = 0;
+    g_mouse_active = 0;
+    pr_info("input: core ready (%d event queue, smooth touch + mouse + USB HID 0x07)\n",
             INPUT_QUEUE);
     return 0;
 }
@@ -417,6 +590,48 @@ void input_get_touch_state(struct touch_state *out)
     if (out) {
         *out = g_touch;
     }
+}
+
+void input_report_mouse_rel(s8 dx, s8 dy, u8 buttons)
+{
+    extern u32 fb_width(void);
+    extern u32 fb_height(void);
+    u32 w = fb_width() ? fb_width() : 1920u;
+    u32 h = fb_height() ? fb_height() : 1080u;
+    s32 nx = (s32)g_mouse_x + (s32)dx * 2;
+    s32 ny = (s32)g_mouse_y + (s32)dy * 2;
+    u8 prev_btns = g_mouse_btns;
+
+    if (nx < 0) nx = 0;
+    if (nx >= (s32)w) nx = (s32)w - 1;
+    if (ny < 0) ny = 0;
+    if (ny >= (s32)h) ny = (s32)h - 1;
+
+    g_mouse_x = (u16)nx;
+    g_mouse_y = (u16)ny;
+    g_mouse_btns = buttons;
+    g_mouse_active = 1;
+
+    if (dx != 0 || dy != 0 || buttons != prev_btns) {
+        struct input_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = INPUT_POINTER_MOVE;
+        ev.x = g_mouse_x;
+        ev.y = g_mouse_y;
+        ev.code = buttons;
+        ev.pressed = (u8)((buttons & 1u) ? 1 : 0);
+        ev.mods = (u8)((buttons & 2u) ? 1 : 0); /* right button flag */
+        ev.timestamp_ms = (u32)clock_uptime_ms();
+        queue_push(&ev);
+    }
+}
+
+void input_get_mouse_state(u16 *x, u16 *y, u8 *buttons, int *active)
+{
+    if (x) *x = g_mouse_x;
+    if (y) *y = g_mouse_y;
+    if (buttons) *buttons = g_mouse_btns;
+    if (active) *active = g_mouse_active;
 }
 
 void input_inject_console(void)

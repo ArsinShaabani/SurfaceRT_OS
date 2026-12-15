@@ -84,6 +84,31 @@ struct touch_cal {
     u8 valid;
 };
 
+/* Parsed HID Report Descriptor layout for touch/digitizer input reports */
+struct hid_touch_layout {
+    int valid;
+    u8 report_id;    /* 0 = no report ID byte */
+    u8 has_tip;
+    u16 tip_bit;     /* bit offset from start of report payload (after wLength) */
+    u16 x_bit;
+    u16 x_bits;
+    u32 x_min;
+    u32 x_max;
+    u16 y_bit;
+    u16 y_bits;
+    u32 y_min;
+    u32 y_max;
+};
+
+int hid_parse_touch_report_desc(const u8 *desc, u32 len,
+                                struct hid_touch_layout *out);
+u32 hid_extract_bits(const u8 *buf, u32 buf_len, u16 bit_off, u16 bit_len);
+void touch_get_debug_info(char *buf, u32 cap);
+
+/* Global USB/Cover mouse cursor state */
+void input_report_mouse_rel(s8 dx, s8 dy, u8 buttons);
+void input_get_mouse_state(u16 *x, u16 *y, u8 *buttons, int *active);
+
 #define TOUCH_CAL_MAGIC 0x5443414Cu
 
 void touch_cal_default(struct touch_cal *c);

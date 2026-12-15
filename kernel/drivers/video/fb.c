@@ -560,6 +560,40 @@ void fb_draw_icon(u32 x, u32 y, u32 size, const char *badge, u32 accent)
     }
 }
 
+void fb_draw_cursor(u32 x, u32 y)
+{
+    static const char *const arrow[16] = {
+        "X",
+        "XX",
+        "X.X",
+        "X..X",
+        "X...X",
+        "X....X",
+        "X.....X",
+        "X......X",
+        "X.......X",
+        "X........X",
+        "X.....XXXX",
+        "X..X..X",
+        "X.X X..X",
+        "XX  X..X",
+        "X    X..X",
+        "     XXXX",
+    };
+    u32 r, c;
+    if (!g_ready) return;
+    for (r = 0; r < 16u; r++) {
+        const char *row = arrow[r];
+        for (c = 0; row[c]; c++) {
+            if (row[c] == 'X') {
+                fb_putpixel(x + c, y + r, 0x00000000);
+            } else if (row[c] == '.') {
+                fb_putpixel(x + c, y + r, 0x00FFFFFF);
+            }
+        }
+    }
+}
+
 void fb_console_set_enabled(int enabled)
 {
     g_console_enabled = enabled ? 1 : 0;

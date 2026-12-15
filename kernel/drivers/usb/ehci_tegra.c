@@ -50,10 +50,15 @@ static struct qh *g_bulk_qh;
 static struct qtd *g_qtd;
 static u8 *g_dma;
 static int g_usb_ready;
+static u32 g_port_speed = 2u; /* 0=FS, 1=LS, 2=HS (from PORTSC PSPD[27:26]) */
 static int g_kbd_addr = -1;
 static int g_kbd_ep, g_kbd_mps, g_kbd_iface;
+static u8 g_kbd_toggle;
+static int g_mouse_addr = -1;
+static int g_mouse_ep, g_mouse_mps, g_mouse_iface;
+static u8 g_mouse_toggle;
 static struct usb_net_info g_net_info;
-static int g_dev0_mps = 64;
+static int g_dev0_mps = 8;
 static char g_usb_status[96] = "not probed";
 
 const char *usb_status_str(void)
@@ -176,6 +181,13 @@ static int usb_port_reset(int port)
         pr_warn("usb: port %d did not enable (portsc=0x%08x)\n", port, v);
         return -1;
     }
+    /* Tegra ChipIdea EHCI PORTSC[27:26] = PSPD (0=FS, 1=LS, 2=HS) */
+    g_port_speed = (v >> 26) & 0x03u;
+    if (g_port_speed > 2u) {
+        g_port_speed = 0u;
+    }
+    pr_info("usb: port %d enabled (speed=%s, portsc=0x%08x)\n", port,
+            g_port_speed == 2u ? "HS" : (g_port_speed == 1u ? "LS" : "FS"), v);
     return 0;
 }
 
@@ -247,9 +259,12 @@ static int usb_control(int addr, int mps, u8 request_type, u8 request,
     }
     dcache_clean_range((uptr)g_qtd, (uptr)g_qtd + 3u * sizeof(struct qtd));
 
-    g_ep0_qh->horiz_link = (u32)(uptr)g_async_head | BIT(1);
-    g_ep0_qh->ep_char = ((u32)mps << 16) | BIT(14) | (2u << 12) |
-                        ((u32)addr & 0x7Fu);
+    {
+        u32 ctrl_flag = (g_port_speed != 2u) ? BIT(27) : 0u;
+        g_ep0_qh->horiz_link = (u32)(uptr)g_async_head | BIT(1);
+        g_ep0_qh->ep_char = ctrl_flag | ((u32)mps << 16) | BIT(14) |
+                            ((g_port_speed & 3u) << 12) | ((u32)addr & 0x7Fu);
+    }
     g_ep0_qh->ep_cap = (1u << 30);
     g_ep0_qh->cur_qtd = 0;
     g_ep0_qh->next_qtd = (u32)(uptr)q_setup;
@@ -351,15 +366,26 @@ static int usb_scan_configuration(int addr, int mps, const u8 *cfg, u32 len)
             }
         } else if (dtype == 5 && pos + 7 <= len) {
             const struct usb_ep_desc *ep = (const struct usb_ep_desc *)(cfg + pos);
-            if ((ep->attributes & 0x03) == 3 && cls == 3 && g_kbd_addr < 0 &&
-                iface >= 0) {
-                g_kbd_addr = addr;
-                g_kbd_ep = ep->address;
-                g_kbd_mps = ep->max_packet;
-                g_kbd_iface = iface;
+            if ((ep->attributes & 0x03) == 3 && (ep->address & 0x80u) &&
+                cls == 3 && iface >= 0) {
+                if (proto == 2 && g_mouse_addr < 0) {
+                    g_mouse_addr = addr;
+                    g_mouse_ep = ep->address & 0x0Fu;
+                    g_mouse_mps = ep->max_packet ? ep->max_packet : 8;
+                    g_mouse_iface = iface;
+                    g_mouse_toggle = 0;
+                    pr_info("usb: HID MOUSE iface %d ep 0x%02x (%u B)\n",
+                            iface, ep->address, ep->max_packet);
+                } else if (g_kbd_addr < 0 && proto != 2) {
+                    g_kbd_addr = addr;
+                    g_kbd_ep = ep->address & 0x0Fu;
+                    g_kbd_mps = ep->max_packet ? ep->max_packet : 8;
+                    g_kbd_iface = iface;
+                    g_kbd_toggle = 0;
+                    pr_info("usb: HID KEYBOARD iface %d ep 0x%02x (%u B)\n",
+                            iface, ep->address, ep->max_packet);
+                }
                 (void)mps;
-                pr_info("usb: HID ep 0x%02x (%u B, %u ms)\n",
-                        ep->address, ep->max_packet, ep->interval);
             } else if ((ep->attributes & 0x03) == 2 &&
                        (cls == 0x0A || net_proto != USB_NET_NONE)) {
                 if (ep->address & 0x80u) {
@@ -395,9 +421,11 @@ static int usb_scan_configuration(int addr, int mps, const u8 *cfg, u32 len)
 static int usb_enumerate_port(int port)
 {
     struct usb_device_desc dev;
-    u8 cfg_buf[256];
+    u8 cfg_buf[512];
     int mps = 8;
 
+    g_kbd_addr = -1;
+    g_mouse_addr = -1;
     usb_port_power(port);
     if (!(usb_rd(EHCI_PORTSC(port)) & EHCI_PORTSC_CONN)) {
         return -1;
@@ -405,6 +433,7 @@ static int usb_enumerate_port(int port)
     if (usb_port_reset(port) != 0) {
         return -1;
     }
+    mps = (g_port_speed == 2u) ? 64 : 8;
     if (usb_get_descriptor(0, mps, 1, 0, &dev, 8) != 0) {
         pr_warn("usb: no device descriptor on port %d\n", port);
         return -1;
@@ -437,9 +466,65 @@ static int usb_enumerate_port(int port)
         }
     }
     if (g_kbd_addr == 1) {
-        usb_control(1, mps, 0x21, 11, 0, (u16)g_kbd_iface, 0, 0);
+        /* SET_PROTOCOL(0=Boot), SET_IDLE(0) */
+        (void)usb_control(1, mps, 0x21, 11, 0, (u16)g_kbd_iface, 0, 0);
+        (void)usb_control(1, mps, 0x21, 10, 0, (u16)g_kbd_iface, 0, 0);
     }
+    if (g_mouse_addr == 1) {
+        (void)usb_control(1, mps, 0x21, 11, 0, (u16)g_mouse_iface, 0, 0);
+        (void)usb_control(1, mps, 0x21, 10, 0, (u16)g_mouse_iface, 0, 0);
+    }
+    snprintf(g_usb_status, sizeof(g_usb_status),
+             "%04x:%04x %s %s%s", dev.vendor, dev.product,
+             g_port_speed == 2u ? "HS" : (g_port_speed == 1u ? "LS" : "FS"),
+             g_kbd_addr > 0 ? "KBD " : "",
+             g_mouse_addr > 0 ? "MOUSE" : (g_kbd_addr > 0 ? "" : "DEV"));
     return 0;
+}
+
+static int usb_intr_in(int addr, int ep, int mps, void *buf, u32 len, u8 *toggle)
+{
+    u8 *stage = g_dma + 256u;
+    struct qtd *q = &g_qtd[3];
+    u32 xfer_len = len > 64u ? 64u : len;
+    u32 rem;
+    int t = (toggle && *toggle) ? 1 : 0;
+
+    if (!g_usb_ready || !g_ep0_qh || !g_qtd || !g_dma || !buf || !xfer_len) {
+        return -1;
+    }
+    memset(stage, 0, xfer_len);
+    dcache_clean_invalidate_range((uptr)stage, (uptr)stage + xfer_len);
+    qtd_init(q, QTD_PID_IN, xfer_len, stage, 1, t);
+    dcache_clean_range((uptr)q, (uptr)q + sizeof(*q));
+
+    g_ep0_qh->horiz_link = (u32)(uptr)g_async_head | BIT(1);
+    g_ep0_qh->ep_char = ((u32)(mps ? mps : 8) << 16) | BIT(14) |
+                        ((g_port_speed & 3u) << 12) |
+                        ((u32)(ep & 0x0Fu) << 8) | ((u32)addr & 0x7Fu);
+    g_ep0_qh->ep_cap = (1u << 30);
+    g_ep0_qh->cur_qtd = 0;
+    g_ep0_qh->next_qtd = (u32)(uptr)q;
+    g_ep0_qh->alt_qtd = 1u;
+    g_ep0_qh->token = 0;
+    dcache_clean_range((uptr)g_ep0_qh, (uptr)g_ep0_qh + 64u);
+
+    if (qh_wait_idle(15u) != 0) {
+        return -1;
+    }
+    if (g_ep0_qh->token & QTD_STATUS_HALTED) {
+        return -1;
+    }
+    if (toggle) {
+        *toggle = (u8)((g_ep0_qh->token >> 31) & 1u);
+    }
+    rem = (g_ep0_qh->token >> 16) & 0x7FFFu;
+    xfer_len = (rem <= xfer_len) ? (xfer_len - rem) : 0u;
+    if (xfer_len) {
+        dcache_invalidate_range((uptr)stage, (uptr)stage + xfer_len);
+        memcpy(buf, stage, xfer_len);
+    }
+    return (int)xfer_len;
 }
 
 static void usb_kbd_thread(void *arg)
@@ -449,23 +534,48 @@ static void usb_kbd_thread(void *arg)
     (void)arg;
 
     memset(last, 0, sizeof(last));
-    pr_info("usb: HID keyboard poller running\n");
+    pr_info("usb: HID keyboard & mouse poller running\n");
     for (;;) {
-        u8 report[8];
-        memset(report, 0, sizeof(report));
-        if (usb_control(g_kbd_addr, 64, 0xA1, 1, 0x0100, (u16)g_kbd_iface,
-                        report, sizeof(report)) == 0) {
-            u8 mods = report[0];
-            for (i = 2; i < 8; i++) {
-                if (report[i] && report[i] != last[i]) {
-                    input_report_key_mod(report[i], mods, 1);
-                } else if (!report[i] && last[i]) {
-                    input_report_key_mod(last[i], mods, 0);
+        if (g_kbd_addr > 0) {
+            u8 report[8];
+            int ok = 0;
+            memset(report, 0, sizeof(report));
+            if (usb_intr_in(g_kbd_addr, g_kbd_ep, g_kbd_mps, report,
+                            sizeof(report), &g_kbd_toggle) >= 3) {
+                ok = 1;
+            } else if (usb_control(g_kbd_addr, g_dev0_mps, 0xA1, 1, 0x0100,
+                                   (u16)g_kbd_iface, report, sizeof(report)) == 0) {
+                ok = 1;
+            }
+            if (ok) {
+                u8 mods = report[0];
+                for (i = 2; i < 8; i++) {
+                    if (report[i] && report[i] != last[i]) {
+                        input_report_key_mod(report[i], mods, 1);
+                    } else if (!report[i] && last[i]) {
+                        input_report_key_mod(last[i], mods, 0);
+                    }
+                }
+                memcpy(last, report, sizeof(last));
+            }
+        }
+        if (g_mouse_addr > 0) {
+            u8 mrep[8];
+            int n;
+            memset(mrep, 0, sizeof(mrep));
+            n = usb_intr_in(g_mouse_addr, g_mouse_ep, g_mouse_mps, mrep,
+                            sizeof(mrep), &g_mouse_toggle);
+            if (n < 3) {
+                if (usb_control(g_mouse_addr, g_dev0_mps, 0xA1, 1, 0x0100,
+                                (u16)g_mouse_iface, mrep, 4u) == 0) {
+                    n = 4;
                 }
             }
-            memcpy(last, report, sizeof(last));
+            if (n >= 3) {
+                input_report_mouse_rel((s8)mrep[1], (s8)mrep[2], mrep[0] & 0x07u);
+            }
         }
-        msleep(20);
+        msleep(12);
     }
 }
 
@@ -478,11 +588,11 @@ static int usb_hotplug_enumerate(void)
     if (usb_enumerate_port(0) != 0) {
         return -1;
     }
-    if (g_kbd_addr > 0) {
+    if (g_kbd_addr > 0 || g_mouse_addr > 0) {
         static int g_kbd_spawned;
         if (!g_kbd_spawned) {
             g_kbd_spawned = 1;
-            thread_create("usbkbd", usb_kbd_thread, 0, 4096);
+            thread_create("usbhid", usb_kbd_thread, 0, 4096);
         }
     }
     if (g_net_info.present) {
@@ -510,6 +620,7 @@ static void usb_poll_thread(void *arg)
             } else if (!now_conn && was_conn) {
                 pr_info("usb: device disconnected\n");
                 g_kbd_addr = -1;
+                g_mouse_addr = -1;
             }
             was_conn = now_conn;
         }
@@ -613,8 +724,8 @@ void usb_start_threads(void)
         return;
     }
     g_started = 1;
-    if (g_kbd_addr > 0) {
-        thread_create("usbkbd", usb_kbd_thread, 0, 4096);
+    if (g_kbd_addr > 0 || g_mouse_addr > 0) {
+        thread_create("usbhid", usb_kbd_thread, 0, 4096);
     }
     thread_create("usbpoll", usb_poll_thread, 0, 4096);
 }

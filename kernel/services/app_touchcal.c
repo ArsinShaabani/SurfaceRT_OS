@@ -108,6 +108,11 @@ static void cal_draw(void)
         fb_draw_text(44, 164,
                      "Drag your finger here to verify 250Hz smooth trail & pixel accuracy!",
                      0x00507090, 0, 2);
+        {
+            char dbg[160];
+            touch_get_debug_info(dbg, sizeof(dbg));
+            fb_draw_text(44, 194, dbg, 0x0070C0E0, 0, 1);
+        }
     }
 }
 
