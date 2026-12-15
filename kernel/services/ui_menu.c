@@ -305,26 +305,49 @@ static const struct srt_app g_app_sys = {
 
 void app_system_register(void) { app_register(&g_app_sys); }
 
-/* ------------------------------------------- Modular Touch Tile Home --- */
+/* ------------------------------------- Graphical Themes & Tile Home --- */
+struct ui_theme {
+    const char *name;
+    u32 bg_top;
+    u32 bg_bot;
+    u32 bar_top;
+    u32 bar_bot;
+    u32 card_top;
+    u32 card_bot;
+    u32 accent;
+};
+
+static const struct ui_theme g_themes[4] = {
+    { "Aurora",  0x000A1324, 0x00050912, 0x0013243C, 0x000C182A, 0x0016253A, 0x000E1826, 0x003498DB },
+    { "Cyber",   0x00140A24, 0x00080510, 0x0024123E, 0x00160B28, 0x00231538, 0x00150D24, 0x00E040FB },
+    { "Ocean",   0x00071B20, 0x00040D12, 0x000E2E36, 0x00091E24, 0x00112D34, 0x000A1D22, 0x0000E5FF },
+    { "Carbon",  0x00171412, 0x00090808, 0x0026201B, 0x00181411, 0x00241F1B, 0x00171411, 0x00FF9100 },
+};
+static int g_theme_idx;
+
 static void compute_tile_rect(int idx, u32 *x, u32 *y, u32 *tw, u32 *th)
 {
     u32 w = fb_width(), h = fb_height();
     u32 cols = 4;
-    u32 gap = 18;
-    u32 margin = 32;
+    u32 gap = 16;
+    u32 margin = 28;
+    u32 rows = (app_count() > 8) ? 3u : 2u;
     u32 tile_w = (w > margin * 2 + gap * (cols - 1))
                  ? (w - margin * 2 - gap * (cols - 1)) / cols : 160;
-    u32 tile_h = (h > 260) ? (h - 210) / 2 : 130;
-    if (tile_h > 190) tile_h = 190;
+    u32 avail_h = (h > 200) ? (h - 178u) : 320u;
+    u32 tile_h = (avail_h - gap * (rows - 1u)) / rows;
+    if (tile_h > 180u) tile_h = 180u;
+    if (tile_h < 100u) tile_h = 100u;
     *tw = tile_w;
     *th = tile_h;
     *x = margin + (u32)(idx % (int)cols) * (tile_w + gap);
-    *y = 92u + (u32)(idx / (int)cols) * (tile_h + gap);
+    *y = 86u + (u32)(idx / (int)cols) * (tile_h + gap);
 }
 
 static void draw_home_launcher(void)
 {
     u32 w = fb_width(), h = fb_height();
+    const struct ui_theme *th = &g_themes[g_theme_idx & 3];
     int i, cnt = app_count();
     int bc = 0, cc = 0, tok = (thermal_read_mc(&bc, &cc) == 0);
     struct net_device *nd = net_default_dev();
@@ -335,48 +358,89 @@ static void draw_home_launcher(void)
         ip_to_str(nd->ip, ip);
     }
 
-    fb_clear(0x00080D16);
-    fb_fill_rect(0, 0, w, 68, 0x00101B2B);
-    fb_fill_rect(0, 68, w, 3, 0x003498DB);
+    /* Smooth vertical wallpaper gradient */
+    fb_fill_gradient_v(0, 0, w, h, th->bg_top, th->bg_bot);
 
-    fb_draw_text(32, 12, "SurfaceRT_OS v2.0", 0x0060E0FF, 0, 3);
-    snprintf(bar, sizeof(bar), "%s | %s | %d Apps | IP %s | %s",
-             SRTOS_BOARD_NAME, SRTOS_SOC_NAME, cnt, ip,
-             tok ? "Thermal OK" : "Tegra4");
-    fb_draw_text(32, 44, bar, 0x00A8C4DC, 0, 1);
+    /* Decorative glowing corner orbs for a rich graphical look */
+    fb_draw_circle((int)w - 80, 90, 140, th->bar_top);
+    fb_draw_circle(70, (int)h - 90, 120, th->bar_top);
 
-    if (tok && w > 500) {
-        snprintf(bar, sizeof(bar), "CPU %dC | RAM %u MiB | BL %d%%",
-                 cc, pmm_free_page_count() * 4u / 1024u, fb_get_backlight());
-        fb_draw_text(w - 320, 26, bar, 0x0060F0B0, 0, 1);
+    /* Glass top bar */
+    fb_fill_gradient_v(0, 0, w, 68, th->bar_top, th->bar_bot);
+    fb_fill_rect(0, 68, w, 3, th->accent);
+
+    fb_draw_text(28, 12, "SurfaceRT_OS v2.1", 0x00FFFFFF, 0, 3);
+    snprintf(bar, sizeof(bar), "%s | %s | %d Modular Apps | IP %s",
+             SRTOS_BOARD_NAME, SRTOS_SOC_NAME, cnt, ip);
+    fb_draw_text(28, 44, bar, 0x00A8C8E4, 0, 1);
+
+    /* Right status pills + 1-tap Theme button */
+    if (w > 640) {
+        if (tok) {
+            snprintf(bar, sizeof(bar), "CPU %dC | RAM %uM",
+                     cc, pmm_free_page_count() * 4u / 1024u);
+        } else {
+            snprintf(bar, sizeof(bar), "RAM %uM | BL %d%%",
+                     pmm_free_page_count() * 4u / 1024u, fb_get_backlight());
+        }
+        fb_draw_round_card(w - 376, 14, 210, 40, 10, th->accent,
+                           th->card_top, th->card_bot);
+        fb_draw_text(w - 360, 28, bar, 0x0070F8C8, 0, 1);
+
+        fb_draw_round_card(w - 154, 14, 134, 40, 10, th->accent,
+                           th->card_top, th->card_bot);
+        snprintf(bar, sizeof(bar), "THEME: %s", th->name);
+        fb_draw_text(w - 142, 28, bar, 0x00FFFFFF, 0, 1);
     }
 
+    /* Graphical Rounded Gradient App Cards with Vector Icons */
     for (i = 0; i < cnt && i < 12; i++) {
         const struct srt_app *a = app_at(i);
-        u32 tx, ty, tw, th;
-        u32 fill, border;
-        compute_tile_rect(i, &tx, &ty, &tw, &th);
-        fill = (i == g_sel) ? 0x0019304A : 0x00111A28;
+        u32 tx, ty, tw, tile_h;
+        u32 border;
+        compute_tile_rect(i, &tx, &ty, &tw, &tile_h);
         border = (i == g_sel) ? 0x00FFFFFF : a->accent;
 
-        fb_draw_box(tx, ty, tw, th, border, fill);
-        fb_fill_rect(tx + 2, ty + 2, tw - 4, 8, a->accent);
+        fb_draw_round_card(tx, ty, tw, tile_h, 16, border,
+                           (i == g_sel) ? 0x00223D5E : th->card_top,
+                           (i == g_sel) ? 0x00142840 : th->card_bot);
 
-        /* Badge pill */
-        fb_draw_box(tx + 18, ty + 24, 84, 34, a->accent, 0x000B131F);
-        fb_draw_text(tx + 30, ty + 34, a->badge ? a->badge : "APP", a->accent, 0, 2);
+        /* Crisp custom vector icon */
+        fb_draw_icon(tx + 18, ty + 18, 52, a->badge, a->accent);
 
-        fb_draw_text(tx + 18, ty + 76, a->title, 0x00FFFFFF, 0, 2);
+        /* Title & subtitle */
+        fb_draw_text(tx + 82, ty + 24, a->title, 0x00FFFFFF, 0, 2);
         if (a->subtitle) {
-            fb_draw_text(tx + 18, ty + 106, a->subtitle, 0x009BB4CC, 0, 1);
+            fb_draw_text(tx + 82, ty + 52, a->subtitle, 0x009BB8D4, 0, 1);
+        }
+        /* Accent bottom strip inside card */
+        if (tile_h > 96) {
+            fb_fill_round_rect(tx + 18, ty + tile_h - 14, tw - 36, 4, 2, a->accent);
         }
     }
 
-    if (h > 48) {
-        fb_fill_rect(0, h - 38, w, 38, 0x00101B2B);
-        fb_draw_text(24, h - 24,
-                     "Touch any tile (250Hz smooth) | Vol-Up/Down + Win Key | Drop .SVC in /SERVICES to add apps",
-                     0x0090B0C8, 0, 1);
+    /* Bottom Graphical Quick Dock */
+    if (h > 80) {
+        u32 dy = h - 62;
+        fb_fill_gradient_v(0, dy, w, 62, th->bar_top, th->bar_bot);
+        fb_fill_rect(0, dy, w, 2, th->accent);
+
+        fb_draw_text(24, dy + 10, "BRIGHTNESS", 0x0098B8D4, 0, 1);
+        fb_draw_bar(24, dy + 26, 220, 22, fb_get_backlight(), th->accent, 0x000A121E);
+
+        fb_draw_round_card(268, dy + 12, 148, 38, 10, 0x0000D2FF, th->card_top, th->card_bot);
+        fb_draw_text(286, dy + 24, "CALIBRATE", 0x00FFFFFF, 0, 1);
+
+        fb_draw_round_card(428, dy + 12, 136, 38, 10, 0x002ECC71, th->card_top, th->card_bot);
+        fb_draw_text(452, dy + 24, "WI-FI OTA", 0x00FFFFFF, 0, 1);
+
+        fb_draw_round_card(576, dy + 12, 136, 38, 10, 0x001ABC9C, th->card_top, th->card_bot);
+        fb_draw_text(602, dy + 24, "CONSOLE", 0x00FFFFFF, 0, 1);
+
+        if (w > 860) {
+            fb_draw_round_card(w - 156, dy + 12, 136, 38, 10, 0x00E74C3C, 0x00341414, 0x00200C0C);
+            fb_draw_text(w - 122, dy + 24, "REBOOT", 0x00FFFFFF, 0, 1);
+        }
     }
 }
 
@@ -408,8 +472,14 @@ void ui_menu_thread(void *arg)
     app_files_register();
     app_tools_register();
     app_ota_register();
+    app_touchcal_register();
+    app_paint_register();
+    app_calc_register();
     app_wifi_register();
     app_system_register();
+
+    /* Load persisted 4-point touch calibration if present on /srtos/touchcal.cfg */
+    (void)touch_load_cal();
 
     /* Start background Wi-Fi OTA listener (UDP 47780) */
     ota_service_start();
@@ -482,16 +552,48 @@ void ui_menu_thread(void *arg)
                     if (act->on_touch) {
                         act->on_touch(ev.x, ev.y, pressed, gesture);
                     }
+                } else if (pressed) {
+                    /* Live touch drag on bottom brightness bar */
+                    u32 dy = fb_height() > 80 ? fb_height() - 62 : 0;
+                    if (dy && ui_hit_rect(ev.x, ev.y, 24, dy + 18, 220, 36)) {
+                        int pct = (int)(((u32)(ev.x - 24) * 100u) / 220u);
+                        if (pct < 10) pct = 10;
+                        if (pct > 100) pct = 100;
+                        fb_set_backlight(pct);
+                        app_request_redraw();
+                    }
                 } else if (!pressed) {
-                    int i, cnt = app_count();
-                    for (i = 0; i < cnt && i < 12; i++) {
-                        u32 tx, ty, tw, th;
-                        compute_tile_rect(i, &tx, &ty, &tw, &th);
-                        if (ui_hit_rect(ev.x, ev.y, tx, ty, tw, th)) {
-                            const struct srt_app *pick = app_at(i);
-                            g_sel = i;
-                            if (pick) app_launch(pick->id);
-                            break;
+                    u32 w = fb_width(), h = fb_height();
+                    u32 dy = h > 80 ? h - 62 : 0;
+                    /* Top-right Theme Switcher pill */
+                    if (w > 640 && ui_hit_rect(ev.x, ev.y, w - 154, 14, 134, 40)) {
+                        g_theme_idx = (g_theme_idx + 1) & 3;
+                        app_request_redraw();
+                    } else if (dy && ev.y >= dy) {
+                        /* Bottom Graphical Dock actions */
+                        if (ui_hit_rect(ev.x, ev.y, 268, dy + 12, 148, 38)) {
+                            app_launch("touchcal");
+                        } else if (ui_hit_rect(ev.x, ev.y, 428, dy + 12, 136, 38)) {
+                            app_launch("ota");
+                        } else if (ui_hit_rect(ev.x, ev.y, 576, dy + 12, 136, 38)) {
+                            g_menu_open = 0;
+                            fb_console_set_enabled(1);
+                            fb_console_clear();
+                            printk("SurfaceRT_OS shell console active. Type 'menu' to return.\n");
+                        } else if (w > 860 && ui_hit_rect(ev.x, ev.y, w - 156, dy + 12, 136, 38)) {
+                            reboot_now();
+                        }
+                    } else {
+                        int i, cnt = app_count();
+                        for (i = 0; i < cnt && i < 12; i++) {
+                            u32 tx, ty, tw, tile_h;
+                            compute_tile_rect(i, &tx, &ty, &tw, &tile_h);
+                            if (ui_hit_rect(ev.x, ev.y, tx, ty, tw, tile_h)) {
+                                const struct srt_app *pick = app_at(i);
+                                g_sel = i;
+                                if (pick) app_launch(pick->id);
+                                break;
+                            }
                         }
                     }
                 }

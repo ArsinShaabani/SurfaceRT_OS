@@ -298,10 +298,265 @@ void fb_draw_bar(u32 x, u32 y, u32 w, u32 h, int percent, u32 fg, u32 bg)
     if (percent > 100) {
         percent = 100;
     }
-    fb_fill_rect(x, y, w, h, bg);
+    fb_fill_round_rect(x, y, w, h, h / 3u, bg);
     fill_w = (w * (u32)percent) / 100u;
-    if (fill_w) {
-        fb_fill_rect(x, y, fill_w, h, fg);
+    if (fill_w > 2u) {
+        fb_fill_round_rect(x, y, fill_w, h, h / 3u, fg);
+    }
+}
+
+static u32 lerp_argb(u32 c0, u32 c1, u32 num, u32 den)
+{
+    u32 r0 = (c0 >> 16) & 0xFFu, g0 = (c0 >> 8) & 0xFFu, b0 = c0 & 0xFFu;
+    u32 r1 = (c1 >> 16) & 0xFFu, g1 = (c1 >> 8) & 0xFFu, b1 = c1 & 0xFFu;
+    u32 r, g, b;
+    if (!den) return c0;
+    r = (u32)((s32)r0 + (((s32)r1 - (s32)r0) * (s32)num) / (s32)den);
+    g = (u32)((s32)g0 + (((s32)g1 - (s32)g0) * (s32)num) / (s32)den);
+    b = (u32)((s32)b0 + (((s32)b1 - (s32)b0) * (s32)num) / (s32)den);
+    return FB_RGB(r, g, b);
+}
+
+void fb_fill_gradient_v(u32 x, u32 y, u32 w, u32 h, u32 top_argb, u32 bot_argb)
+{
+    u32 row;
+    if (!g_ready || !w || !h) return;
+    for (row = 0; row < h && y + row < g_fb.height; row++) {
+        u32 col = lerp_argb(top_argb, bot_argb, row, h > 1u ? h - 1u : 1u);
+        fb_hline(x, y + row, w, col);
+    }
+}
+
+void fb_fill_circle(int cx, int cy, int r, u32 argb)
+{
+    int dy;
+    if (!g_ready || r <= 0) return;
+    for (dy = -r; dy <= r; dy++) {
+        int py = cy + dy;
+        int dx = 0;
+        if (py < 0 || py >= (int)g_fb.height) continue;
+        while ((dx + 1) * (dx + 1) + dy * dy <= r * r) {
+            dx++;
+        }
+        {
+            int x0 = cx - dx;
+            int x1 = cx + dx;
+            if (x1 < 0 || x0 >= (int)g_fb.width) continue;
+            if (x0 < 0) x0 = 0;
+            if (x1 >= (int)g_fb.width) x1 = (int)g_fb.width - 1;
+            fb_hline((u32)x0, (u32)py, (u32)(x1 - x0 + 1), argb);
+        }
+    }
+}
+
+void fb_draw_circle(int cx, int cy, int r, u32 argb)
+{
+    int x = r, y = 0, err = 1 - r;
+    if (!g_ready || r <= 0) return;
+    while (x >= y) {
+        if (cx + x >= 0 && cy + y >= 0) fb_putpixel((u32)(cx + x), (u32)(cy + y), argb);
+        if (cx + y >= 0 && cy + x >= 0) fb_putpixel((u32)(cx + y), (u32)(cy + x), argb);
+        if (cx - y >= 0 && cy + x >= 0) fb_putpixel((u32)(cx - y), (u32)(cy + x), argb);
+        if (cx - x >= 0 && cy + y >= 0) fb_putpixel((u32)(cx - x), (u32)(cy + y), argb);
+        if (cx - x >= 0 && cy - y >= 0) fb_putpixel((u32)(cx - x), (u32)(cy - y), argb);
+        if (cx - y >= 0 && cy - x >= 0) fb_putpixel((u32)(cx - y), (u32)(cy - x), argb);
+        if (cx + y >= 0 && cy - x >= 0) fb_putpixel((u32)(cx + y), (u32)(cy - x), argb);
+        if (cx + x >= 0 && cy - y >= 0) fb_putpixel((u32)(cx + x), (u32)(cy - y), argb);
+        y++;
+        if (err < 0) {
+            err += 2 * y + 1;
+        } else {
+            x--;
+            err += 2 * (y - x + 1);
+        }
+    }
+}
+
+void fb_draw_line(int x0, int y0, int x1, int y1, u32 argb)
+{
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    int sx = x0 < x1 ? 1 : -1;
+    int dy = -(y1 > y0 ? y1 - y0 : y0 - y1);
+    int sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    if (!g_ready) return;
+    for (;;) {
+        if (x0 >= 0 && y0 >= 0) {
+            fb_putpixel((u32)x0, (u32)y0, argb);
+        }
+        if (x0 == x1 && y0 == y1) break;
+        {
+            int e2 = 2 * err;
+            if (e2 >= dy) { err += dy; x0 += sx; }
+            if (e2 <= dx) { err += dx; y0 += sy; }
+        }
+    }
+}
+
+void fb_draw_thick_line(int x0, int y0, int x1, int y1, int radius, u32 argb)
+{
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    int sx = x0 < x1 ? 1 : -1;
+    int dy = -(y1 > y0 ? y1 - y0 : y0 - y1);
+    int sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    if (!g_ready) return;
+    if (radius <= 1) {
+        fb_draw_line(x0, y0, x1, y1, argb);
+        return;
+    }
+    for (;;) {
+        fb_fill_circle(x0, y0, radius, argb);
+        if (x0 == x1 && y0 == y1) break;
+        {
+            int e2 = 2 * err;
+            if (e2 >= dy) { err += dy; x0 += sx; }
+            if (e2 <= dx) { err += dx; y0 += sy; }
+        }
+    }
+}
+
+static u32 round_inset(u32 r, u32 dy)
+{
+    u32 d = r - dy;
+    u32 x = 0;
+    while ((x + 1u) * (x + 1u) + d * d <= r * r) {
+        x++;
+    }
+    return (r > x) ? (r - x) : 0u;
+}
+
+void fb_fill_round_rect(u32 x, u32 y, u32 w, u32 h, u32 r, u32 argb)
+{
+    u32 row;
+    if (!g_ready || !w || !h) return;
+    if (r * 2u > w) r = w / 2u;
+    if (r * 2u > h) r = h / 2u;
+    for (row = 0; row < h && y + row < g_fb.height; row++) {
+        u32 ins = 0;
+        if (row < r) {
+            ins = round_inset(r, row);
+        } else if (row >= h - r) {
+            ins = round_inset(r, h - 1u - row);
+        }
+        if (w > ins * 2u) {
+            fb_hline(x + ins, y + row, w - ins * 2u, argb);
+        }
+    }
+}
+
+void fb_draw_round_card(u32 x, u32 y, u32 w, u32 h, u32 r,
+                        u32 border, u32 top_fill, u32 bot_fill)
+{
+    u32 row;
+    if (!g_ready || w < 4u || h < 4u) return;
+    if (r * 2u > w) r = w / 2u;
+    if (r * 2u > h) r = h / 2u;
+
+    /* Soft drop shadow */
+    fb_fill_round_rect(x + 4u, y + 5u, w, h, r, 0x0004070D);
+    /* Outer glowing border */
+    fb_fill_round_rect(x, y, w, h, r, border);
+    /* Inner vertical gradient body */
+    for (row = 2u; row + 2u < h && y + row < g_fb.height; row++) {
+        u32 ins = 2u;
+        u32 ir = (r > 2u) ? (r - 2u) : 0u;
+        u32 irow = row - 2u;
+        u32 ih = h - 4u;
+        u32 col = lerp_argb(top_fill, bot_fill, irow, ih > 1u ? ih - 1u : 1u);
+        if (irow < ir) {
+            ins += round_inset(ir, irow);
+        } else if (irow >= ih - ir) {
+            ins += round_inset(ir, ih - 1u - irow);
+        }
+        if (w > ins * 2u) {
+            fb_hline(x + ins, y + row, w - ins * 2u, col);
+        }
+    }
+}
+
+/* Custom crisp vector app icons for the graphical launcher */
+void fb_draw_icon(u32 x, u32 y, u32 size, const char *badge, u32 accent)
+{
+    int cx = (int)(x + size / 2u);
+    int cy = (int)(y + size / 2u);
+    int r = (int)(size / 2u);
+
+    /* Glowing circular icon backdrop */
+    fb_fill_circle(cx, cy, r, 0x000B1320);
+    fb_draw_circle(cx, cy, r, accent);
+    fb_draw_circle(cx, cy, r - 1, accent);
+
+    if (!badge) return;
+
+    if (strcmp(badge, "DISP") == 0) {
+        /* Monitor + stand */
+        fb_draw_box(x + 11, y + 13, size - 22, size - 30, accent, 0x00132C44);
+        fb_fill_rect(x + size / 2u - 3, y + size - 17, 6, 6, accent);
+        fb_fill_rect(x + 16, y + size - 11, size - 32, 3, accent);
+    } else if (strcmp(badge, "PLAY") == 0) {
+        /* Gamepad */
+        fb_fill_round_rect(x + 10, y + 18, size - 20, size - 34, 8, 0x001E1630);
+        fb_fill_rect(x + 16, y + 24, 10, 3, accent);
+        fb_fill_rect(x + 19, y + 21, 3, 9, accent);
+        fb_fill_circle((int)(x + size - 18), (int)(y + 23), 3, 0x00FF70A0);
+        fb_fill_circle((int)(x + size - 14), (int)(y + 28), 3, 0x0050F0A0);
+    } else if (strcmp(badge, "DECK") == 0) {
+        /* 3x2 Stream Deck grid */
+        u32 gx, gy;
+        for (gy = 0; gy < 2; gy++) {
+            for (gx = 0; gx < 3; gx++) {
+                fb_fill_round_rect(x + 12 + gx * 11, y + 16 + gy * 11, 8, 8, 2,
+                                   (gx + gy) % 2 ? 0x00FFFFFF : accent);
+            }
+        }
+    } else if (strcmp(badge, "FILE") == 0) {
+        /* Folder icon */
+        fb_fill_round_rect(x + 11, y + 14, 14, 6, 2, accent);
+        fb_fill_round_rect(x + 11, y + 18, size - 22, size - 30, 4, accent);
+        fb_fill_rect(x + 14, y + 22, size - 28, size - 37, 0x001E180C);
+    } else if (strcmp(badge, "TOOL") == 0) {
+        /* Oscilloscope wave */
+        fb_draw_line((int)x + 10, cy, (int)x + 17, cy, accent);
+        fb_draw_line((int)x + 17, cy, (int)x + 22, cy - 11, 0x00FFFFFF);
+        fb_draw_line((int)x + 22, cy - 11, (int)x + 28, cy + 11, 0x00FFFFFF);
+        fb_draw_line((int)x + 28, cy + 11, (int)x + 34, cy, accent);
+        fb_draw_line((int)x + 34, cy, (int)x + (int)size - 10, cy, accent);
+    } else if (strcmp(badge, "OTA") == 0) {
+        /* Wireless up-arrow */
+        fb_draw_line(cx, cy - 11, cx, cy + 10, accent);
+        fb_draw_line(cx - 1, cy - 11, cx - 1, cy + 10, accent);
+        fb_draw_line(cx, cy - 11, cx - 8, cy - 3, 0x00FFFFFF);
+        fb_draw_line(cx, cy - 11, cx + 8, cy - 3, 0x00FFFFFF);
+        fb_fill_rect(x + 14, y + size - 14, size - 28, 3, accent);
+    } else if (strcmp(badge, "CAL") == 0) {
+        /* Touch Calibration Crosshair */
+        fb_draw_circle(cx, cy, r - 8, 0x00FFFFFF);
+        fb_draw_line(cx - r + 5, cy, cx + r - 5, cy, accent);
+        fb_draw_line(cx, cy - r + 5, cx, cy + r - 5, accent);
+        fb_fill_circle(cx, cy, 3, 0x00FF5070);
+    } else if (strcmp(badge, "DRAW") == 0) {
+        /* Sketchpad / Paint brush */
+        fb_draw_thick_line((int)x + 14, (int)y + (int)size - 14,
+                           (int)x + (int)size - 14, (int)y + 14, 3, accent);
+        fb_fill_circle((int)x + 14, (int)y + (int)size - 14, 4, 0x00FF60A0);
+    } else if (strcmp(badge, "CALC") == 0) {
+        /* Calculator */
+        fb_draw_box(x + 14, y + 11, size - 28, size - 22, accent, 0x00122230);
+        fb_fill_rect(x + 17, y + 14, size - 34, 7, 0x0060E0FF);
+        fb_fill_rect(x + 18, y + 25, 5, 4, 0x00FFFFFF);
+        fb_fill_rect(x + 26, y + 25, 5, 4, 0x00FFFFFF);
+        fb_fill_rect(x + 18, y + 32, 5, 4, 0x00FFFFFF);
+        fb_fill_rect(x + 26, y + 32, 5, 4, accent);
+    } else if (strcmp(badge, "WIFI") == 0) {
+        /* Wi-Fi arcs */
+        fb_fill_circle(cx, cy + 9, 3, 0x00FFFFFF);
+        fb_draw_circle(cx, cy + 9, 8, accent);
+        fb_draw_circle(cx, cy + 9, 14, accent);
+        fb_fill_rect(x + 4, (u32)(cy + 11), size - 8, 12, 0x000B1320);
+    } else {
+        /* Fallback text badge */
+        fb_draw_text(x + 10, y + size / 2u - 4, badge, 0x00FFFFFF, 0, 1);
     }
 }
 

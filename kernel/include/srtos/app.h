@@ -51,6 +51,9 @@ void app_desk_register(void);
 void app_tools_register(void);
 void app_files_register(void);
 void app_ota_register(void);
+void app_touchcal_register(void);
+void app_paint_register(void);
+void app_calc_register(void);
 void app_wifi_register(void);
 void app_system_register(void);
 

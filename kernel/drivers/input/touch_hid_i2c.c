@@ -12,6 +12,7 @@
 #include <srtos/fb.h>
 #include <srtos/clock.h>
 #include <srtos/sched.h>
+#include <srtos/vfs.h>
 #include <srtos/string.h>
 #include <srtos/soc.h>
 
@@ -34,9 +35,52 @@ static struct {
     u16 pid;
     u32 max_x;
     u32 max_y;
+    u16 last_raw_x;
+    u16 last_raw_y;
+    int last_raw_down;
+    struct touch_cal cal;
     struct touch_filter filter;
     char status[64];
 } T;
+
+void touch_get_cal(struct touch_cal *out)
+{
+    if (out) *out = T.cal;
+}
+
+void touch_set_cal(const struct touch_cal *in)
+{
+    if (in && in->valid) {
+        T.cal = *in;
+        T.cal.magic = TOUCH_CAL_MAGIC;
+    }
+}
+
+void touch_get_raw_last(u16 *rx, u16 *ry, int *down)
+{
+    if (rx) *rx = T.last_raw_x;
+    if (ry) *ry = T.last_raw_y;
+    if (down) *down = T.last_raw_down;
+}
+
+int touch_save_cal(void)
+{
+    return vfs_write_file("/srtos/touchcal.cfg", &T.cal, sizeof(T.cal));
+}
+
+int touch_load_cal(void)
+{
+    struct touch_cal c;
+    u32 len = 0;
+    if (vfs_read_file("/srtos/touchcal.cfg", &c, sizeof(c), &len) == 0 &&
+        len == sizeof(c) && c.magic == TOUCH_CAL_MAGIC && c.valid) {
+        T.cal = c;
+        pr_info("touch: loaded calibration [%u..%u, %u..%u] swap=%u inv=%u/%u\n",
+                c.min_x, c.max_x, c.min_y, c.max_y, c.swap_xy, c.inv_x, c.inv_y);
+        return 0;
+    }
+    return -1;
+}
 
 const char *touch_status_str(void)
 {
@@ -106,6 +150,7 @@ int touch_init(void)
     int addr;
 
     memset(&T, 0, sizeof(T));
+    touch_cal_default(&T.cal);
     touch_filter_init(&T.filter);
     strlcpy(T.status, "probing", sizeof(T.status));
 
@@ -180,16 +225,24 @@ static void touch_poll_thread(void *arg)
                 u16 sx, sy;
                 u8 gesture;
 
+                T.last_raw_x = raw_x;
+                T.last_raw_y = raw_y;
+                T.last_raw_down = pressed;
                 if (raw_x > T.max_x) {
                     T.max_x = (raw_x > 16384u) ? 32767u :
                               (raw_x > 4095u) ? 16383u : 4095u;
+                    if (T.cal.min_x == 0 && T.cal.max_x < T.max_x) {
+                        T.cal.max_x = (u16)T.max_x;
+                    }
                 }
                 if (raw_y > T.max_y) {
                     T.max_y = (raw_y > 16384u) ? 32767u :
                               (raw_y > 4095u) ? 16383u : 4095u;
+                    if (T.cal.min_y == 0 && T.cal.max_y < T.max_y) {
+                        T.cal.max_y = (u16)T.max_y;
+                    }
                 }
-                sx = (u16)(((u32)raw_x * w) / (T.max_x ? T.max_x : 1u));
-                sy = (u16)(((u32)raw_y * h) / (T.max_y ? T.max_y : 1u));
+                touch_cal_apply(&T.cal, raw_x, raw_y, (u16)w, (u16)h, &sx, &sy);
 
                 gesture = touch_filter_update(&T.filter, sx, sy, pressed,
                                               now, (u16)w, (u16)h);

@@ -37,6 +37,15 @@ void fb_flush(void);
 void fb_draw_text(u32 x, u32 y, const char *text, u32 fg, u32 bg, u32 scale);
 void fb_draw_box(u32 x, u32 y, u32 w, u32 h, u32 border, u32 fill);
 void fb_draw_bar(u32 x, u32 y, u32 w, u32 h, int percent, u32 fg, u32 bg);
+void fb_fill_gradient_v(u32 x, u32 y, u32 w, u32 h, u32 top_argb, u32 bot_argb);
+void fb_fill_circle(int cx, int cy, int r, u32 argb);
+void fb_draw_circle(int cx, int cy, int r, u32 argb);
+void fb_draw_line(int x0, int y0, int x1, int y1, u32 argb);
+void fb_draw_thick_line(int x0, int y0, int x1, int y1, int radius, u32 argb);
+void fb_fill_round_rect(u32 x, u32 y, u32 w, u32 h, u32 r, u32 argb);
+void fb_draw_round_card(u32 x, u32 y, u32 w, u32 h, u32 r,
+                        u32 border, u32 top_fill, u32 bot_fill);
+void fb_draw_icon(u32 x, u32 y, u32 size, const char *badge, u32 accent);
 int fb_set_backlight(int percent);
 int fb_get_backlight(void);
 

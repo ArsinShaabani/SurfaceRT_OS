@@ -71,6 +71,34 @@ struct touch_state {
     u32 events;
 };
 
+/* 4-point affine/linear digitizer calibration (persisted in /srtos/touchcal.cfg) */
+struct touch_cal {
+    u32 magic;     /* 0x5443414Cu = "TCAL" */
+    u16 min_x;
+    u16 max_x;
+    u16 min_y;
+    u16 max_y;
+    u8 swap_xy;
+    u8 inv_x;
+    u8 inv_y;
+    u8 valid;
+};
+
+#define TOUCH_CAL_MAGIC 0x5443414Cu
+
+void touch_cal_default(struct touch_cal *c);
+void touch_cal_apply(const struct touch_cal *c, u16 raw_x, u16 raw_y,
+                     u16 screen_w, u16 screen_h, u16 *out_x, u16 *out_y);
+int touch_cal_compute_4pt(struct touch_cal *c,
+                          const u16 raw_x[4], const u16 raw_y[4],
+                          u32 margin_pct);
+
+void touch_get_cal(struct touch_cal *out);
+void touch_set_cal(const struct touch_cal *in);
+void touch_get_raw_last(u16 *rx, u16 *ry, int *down);
+int touch_save_cal(void);
+int touch_load_cal(void);
+
 void touch_filter_init(struct touch_filter *tf);
 u8 touch_filter_update(struct touch_filter *tf, u16 raw_x, u16 raw_y,
                        int pressed, u32 now_ms, u16 screen_w, u16 screen_h);

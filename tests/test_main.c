@@ -814,6 +814,32 @@ static void test_v2_all_in_one_suite(void)
         CHECK_EQ(g, TOUCH_GESTURE_EDGE_BACK);
     }
 
+    /* 1b. 4-Point Touch Calibration math (normal, inverted & X/Y swapped) */
+    {
+        struct touch_cal c;
+        u16 sx = 0, sy = 0;
+        /* Normal digitizer 0..4095 tapped at 10% inset corners */
+        const u16 rx_norm[4] = { 410, 3685, 3685, 410 };
+        const u16 ry_norm[4] = { 410, 410, 3685, 3685 };
+        CHECK_EQ(touch_cal_compute_4pt(&c, rx_norm, ry_norm, 10), 0);
+        CHECK_EQ(c.swap_xy, 0);
+        CHECK_EQ(c.inv_x, 0);
+        CHECK_EQ(c.inv_y, 0);
+        touch_cal_apply(&c, 2048, 2048, 1920, 1080, &sx, &sy);
+        CHECK(sx >= 950 && sx <= 970);
+        CHECK(sy >= 530 && sy <= 550);
+
+        /* Swapped + inverted X digitizer */
+        const u16 rx_swap[4] = { 410, 410, 3685, 3685 };
+        const u16 ry_swap[4] = { 3685, 410, 410, 3685 };
+        CHECK_EQ(touch_cal_compute_4pt(&c, rx_swap, ry_swap, 10), 0);
+        CHECK_EQ(c.swap_xy, 1);
+        CHECK_EQ(c.inv_x, 1);
+        touch_cal_apply(&c, 410, 3685, 1920, 1080, &sx, &sy);
+        CHECK(sx >= 160 && sx <= 220); /* ~10% of 1920 */
+        CHECK(sy >= 90 && sy <= 130);  /* ~10% of 1080 */
+    }
+
     /* 2. SRDP Touch-Back, Stream Deck & Host Telemetry codecs */
     {
         struct srdp_input_event in;

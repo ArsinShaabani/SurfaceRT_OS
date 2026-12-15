@@ -55,6 +55,118 @@ char input_hid_translate(u8 hid_usage, u8 mods)
     return hid_plain[hid_usage];
 }
 
+static inline s32 iabs32(s32 v) { return v < 0 ? -v : v; }
+
+/* -------------------------------------------- 4-Point Touch Calibration --- */
+void touch_cal_default(struct touch_cal *c)
+{
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+    c->magic = TOUCH_CAL_MAGIC;
+    c->min_x = 0;
+    c->max_x = 4095u;
+    c->min_y = 0;
+    c->max_y = 4095u;
+    c->valid = 1;
+}
+
+void touch_cal_apply(const struct touch_cal *c, u16 raw_x, u16 raw_y,
+                     u16 screen_w, u16 screen_h, u16 *out_x, u16 *out_y)
+{
+    s32 rx = c && c->swap_xy ? (s32)raw_y : (s32)raw_x;
+    s32 ry = c && c->swap_xy ? (s32)raw_x : (s32)raw_y;
+    s32 min_x = (c && c->valid) ? (s32)c->min_x : 0;
+    s32 max_x = (c && c->valid && c->max_x > c->min_x) ? (s32)c->max_x : 4095;
+    s32 min_y = (c && c->valid) ? (s32)c->min_y : 0;
+    s32 max_y = (c && c->valid && c->max_y > c->min_y) ? (s32)c->max_y : 4095;
+    s32 sx, sy;
+
+    if (rx < min_x) rx = min_x;
+    if (rx > max_x) rx = max_x;
+    if (ry < min_y) ry = min_y;
+    if (ry > max_y) ry = max_y;
+
+    sx = ((rx - min_x) * (s32)(screen_w > 1u ? screen_w - 1u : 1u)) / (max_x - min_x);
+    sy = ((ry - min_y) * (s32)(screen_h > 1u ? screen_h - 1u : 1u)) / (max_y - min_y);
+
+    if (c && c->inv_x) sx = (s32)(screen_w - 1u) - sx;
+    if (c && c->inv_y) sy = (s32)(screen_h - 1u) - sy;
+
+    if (sx < 0) sx = 0;
+    if (sx >= (s32)screen_w) sx = (s32)screen_w - 1;
+    if (sy < 0) sy = 0;
+    if (sy >= (s32)screen_h) sy = (s32)screen_h - 1;
+
+    if (out_x) *out_x = (u16)sx;
+    if (out_y) *out_y = (u16)sy;
+}
+
+/*
+ * Computes calibration from 4 corner taps:
+ *   0=Top-Left, 1=Top-Right, 2=Bottom-Right, 3=Bottom-Left
+ * each placed at `margin_pct`% (e.g. 10%) inset from screen edges.
+ */
+int touch_cal_compute_4pt(struct touch_cal *c,
+                          const u16 raw_x[4], const u16 raw_y[4],
+                          u32 margin_pct)
+{
+    s32 dx_h, dy_h, dx_v, dy_v;
+    s32 left, right, top, bot;
+    s32 span_x, span_y, pad_x, pad_y;
+    u8 swap_xy = 0, inv_x = 0, inv_y = 0;
+
+    if (!c || !raw_x || !raw_y || margin_pct >= 40u) {
+        return -1;
+    }
+
+    /* Detect if physical digitizer X/Y axes are swapped */
+    dx_h = ((s32)raw_x[1] - (s32)raw_x[0]) + ((s32)raw_x[2] - (s32)raw_x[3]);
+    dy_h = ((s32)raw_y[1] - (s32)raw_y[0]) + ((s32)raw_y[2] - (s32)raw_y[3]);
+    dx_v = ((s32)raw_x[3] - (s32)raw_x[0]) + ((s32)raw_x[2] - (s32)raw_x[1]);
+    dy_v = ((s32)raw_y[3] - (s32)raw_y[0]) + ((s32)raw_y[2] - (s32)raw_y[1]);
+
+    if (iabs32(dy_h) > iabs32(dx_h) && iabs32(dx_v) > iabs32(dy_v)) {
+        swap_xy = 1;
+        left  = ((s32)raw_y[0] + (s32)raw_y[3]) / 2;
+        right = ((s32)raw_y[1] + (s32)raw_y[2]) / 2;
+        top   = ((s32)raw_x[0] + (s32)raw_x[1]) / 2;
+        bot   = ((s32)raw_x[2] + (s32)raw_x[3]) / 2;
+    } else {
+        left  = ((s32)raw_x[0] + (s32)raw_x[3]) / 2;
+        right = ((s32)raw_x[1] + (s32)raw_x[2]) / 2;
+        top   = ((s32)raw_y[0] + (s32)raw_y[1]) / 2;
+        bot   = ((s32)raw_y[2] + (s32)raw_y[3]) / 2;
+    }
+
+    if (right < left) { s32 tmp = left; left = right; right = tmp; inv_x = 1; }
+    if (bot < top)    { s32 tmp = top;  top = bot;    bot = tmp;   inv_y = 1; }
+
+    span_x = right - left;
+    span_y = bot - top;
+    if (span_x < 64 || span_y < 64) {
+        return -1;
+    }
+
+    /* Extrapolate from inner margin box (100 - 2*margin)% to full 0..100% edge */
+    pad_x = (span_x * (s32)margin_pct) / (s32)(100u - 2u * margin_pct);
+    pad_y = (span_y * (s32)margin_pct) / (s32)(100u - 2u * margin_pct);
+    left  = left > pad_x ? left - pad_x : 0;
+    right = right + pad_x;
+    top   = top > pad_y ? top - pad_y : 0;
+    bot   = bot + pad_y;
+
+    c->magic = TOUCH_CAL_MAGIC;
+    c->min_x = (u16)left;
+    c->max_x = (u16)(right > 65535 ? 65535 : right);
+    c->min_y = (u16)top;
+    c->max_y = (u16)(bot > 65535 ? 65535 : bot);
+    c->swap_xy = swap_xy;
+    c->inv_x = inv_x;
+    c->inv_y = inv_y;
+    c->valid = 1;
+    return 0;
+}
+
 /* ------------------------------------------------ Adaptive Smooth Touch --- */
 void touch_filter_init(struct touch_filter *tf)
 {
@@ -62,8 +174,6 @@ void touch_filter_init(struct touch_filter *tf)
         memset(tf, 0, sizeof(*tf));
     }
 }
-
-static inline s32 iabs32(s32 v) { return v < 0 ? -v : v; }
 
 /*
  * Velocity-adaptive exponential smoothing (One-Euro inspired):
