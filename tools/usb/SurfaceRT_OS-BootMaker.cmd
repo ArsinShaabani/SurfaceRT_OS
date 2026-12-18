@@ -3,12 +3,15 @@ setlocal EnableDelayedExpansion
 title SurfaceRT_OS v4.2 Smart Dual-Boot Maker (Windows RT 8.1 Native CMD)
 color 0B
 
-:: Elevate to Administrator using built-in Start-Process cmdlet (ConstrainedLanguage safe!)
-net session >nul 2>&1
+:: Check Administrator cleanly using bcdedit (zero PowerShell, zero infinite loop!)
+bcdedit /enum {current} >nul 2>&1
 if %errorlevel% neq 0 (
-    echo Requesting Administrator privileges...
-    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
-    exit /b
+    echo ========================================================================
+    echo   [!] Administrator privileges required!
+    echo   Right-click SurfaceRT_OS-BootMaker.cmd -^> "Run as administrator"
+    echo ========================================================================
+    pause
+    exit /b 1
 )
 
 set "SRCDIR=%~dp0"
@@ -287,11 +290,12 @@ set "LG=%~2"
 set "DESK_CMD=%USERPROFILE%\Desktop\Boot SurfaceRT_OS Now.cmd"
 (
     echo @echo off
-    echo :: 1-Click Fast Boot into SurfaceRT_OS (~3 seconds). Next reboot returns to Windows RT!
-    echo net session ^>nul 2^>^&1
+    echo :: 1-Click Fast Boot into SurfaceRT_OS ^(~3 seconds^). Next reboot returns to Windows RT!
+    echo bcdedit /enum {current} ^>nul 2^>^&1
     echo if %%errorlevel%% neq 0 ^(
-    echo     powershell -NoProfile -Command "Start-Process -FilePath '%%~f0' -Verb RunAs"
-    echo     exit /b
+    echo     echo [!] Right-click "Boot SurfaceRT_OS Now.cmd" -^> Run as administrator
+    echo     pause
+    echo     exit /b 1
     echo ^)
     echo echo Setting one-shot boot to SurfaceRT_OS ^(%LG%^)...
     echo bcdedit /bootsequence %LG%

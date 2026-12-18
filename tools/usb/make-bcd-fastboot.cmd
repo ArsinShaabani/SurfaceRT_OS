@@ -3,11 +3,14 @@ setlocal EnableDelayedExpansion
 title SurfaceRT_OS - 3-Second BCD FastBoot USB Maker (Native CMD)
 color 0E
 
-net session >nul 2>&1
+bcdedit /enum {current} >nul 2>&1
 if %errorlevel% neq 0 (
-    echo Requesting Administrator privileges...
-    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
-    exit /b
+    echo ========================================================================
+    echo   [!] Administrator privileges required!
+    echo   Right-click make-bcd-fastboot.cmd -^> "Run as administrator"
+    echo ========================================================================
+    pause
+    exit /b 1
 )
 
 echo ========================================================================

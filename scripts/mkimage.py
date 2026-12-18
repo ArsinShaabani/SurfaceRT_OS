@@ -559,8 +559,7 @@ def build_usb_files_zip(zip_path, loader, kernel, modules, platform=DEFAULT_PLAT
                 p = fw_dir / fname
                 if p.is_file() and p.stat().st_size >= 1024:
                     zf.writestr("FIRMWARE/%s" % fname.upper(), p.read_bytes())
-        for helper in ("SurfaceRT_OS-BootMaker.cmd", "bootmaker.ps1",
-                       "make-bcd-fastboot.cmd", "make-bcd-fastboot.ps1"):
+        for helper in ("SurfaceRT_OS-BootMaker.cmd", "make-bcd-fastboot.cmd"):
             hp = ROOT / "tools" / "usb" / helper
             if hp.is_file():
                 zf.writestr(helper, hp.read_bytes())
