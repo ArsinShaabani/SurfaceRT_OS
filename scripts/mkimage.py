@@ -14,8 +14,10 @@ import argparse
 import hashlib
 import os
 import shutil
+import struct
 import sys
 import time
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -513,6 +515,51 @@ def optimal_fat32_cluster_bytes(size_bytes):
     return 512
 
 
+def build_usb_files_zip(zip_path, loader, kernel, modules, platform=DEFAULT_PLATFORM,
+                        firmware_dir=None, wifi_ssid="", wifi_pass=""):
+    """Build a tiny (~1.5 MiB) ready-to-extract FAT32 USB ZIP (just like BMR and
+    Tegra Jailbreak USB — zero raw GPT .img mismatch!). Format any USB drive as
+    FAT32 in Windows and extract this ZIP straight to the USB root."""
+    soc = PLATFORMS[platform]
+    fw_dir = Path(firmware_dir) if firmware_dir else (ROOT / ".firmware")
+    ssid = wifi_ssid.strip()
+    pw = wifi_pass
+    if not ssid and (fw_dir / "wifi.cfg").exists():
+        for line in (fw_dir / "wifi.cfg").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("ssid="):
+                ssid = line[5:].strip()
+            elif line.startswith("pass="):
+                pw = line[5:].strip()
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("EFI/BOOT/BOOTARM.EFI", loader)
+        zf.writestr("EFI/Microsoft/Boot/bootmgfw.efi", loader)
+        zf.writestr("SRTOS/KERNEL.ELF", kernel)
+        zf.writestr("SRTOS/BOOT.CFG", boot_cfg(platform).encode("utf-8"))
+        zf.writestr("SRTOS/PLATFORM", ("%s\n%s\n%s\n%s\n" % (
+            platform, soc["board"], soc["soc"], soc["cpu"])).encode("utf-8"))
+        zf.writestr("SRTOS/DEFAULT", b"srtos".ljust(16, b"\x00"))
+        zf.writestr("SRTOS/VERSION", ("SurfaceRT_OS 4.0.2 (FastBoot Extracted USB)\n"
+                                      "built %s\n" % time.strftime("%Y-%m-%d %H:%M:%S")).encode("utf-8"))
+        if ssid:
+            zf.writestr("SRTOS/WIFI.CFG", ("ssid=%s\npass=%s\n" % (ssid, pw)).encode("utf-8"))
+        zf.writestr("ROMS/README.TXT", (
+            "SurfaceRT_OS /ROMS Game Cartridge Directory\r\n"
+            "Drop .NES, .GB, .GBC, .CH8, .ROM, .SMD, .MD files here!\r\n"
+        ).encode("utf-8"))
+        zf.writestr("ROMS/DEMO.NES", build_demo_nes_rom())
+        zf.writestr("ROMS/DEMO.GB", build_demo_gb_rom())
+        zf.writestr("ROMS/SAVES/README.TXT", b"Instant Save States directory\r\n")
+        for name, data in modules.items():
+            zf.writestr("SERVICES/%s" % name, data)
+        if fw_dir.is_dir():
+            for fname in ("sd8897.bin", "88w8797.bin"):
+                p = fw_dir / fname
+                if p.is_file() and p.stat().st_size >= 1024:
+                    zf.writestr("FIRMWARE/%s" % fname.upper(), p.read_bytes())
+    return zip_path
+
+
 def build_esp(build_dir, size, loader, kernel, modules, platform=DEFAULT_PLATFORM,
               firmware_dir=None, wifi_ssid="", wifi_pass=""):
     fs = fat32.Fat32Builder(size, cluster_bytes=optimal_fat32_cluster_bytes(size),
@@ -529,7 +576,7 @@ def build_esp(build_dir, size, loader, kernel, modules, platform=DEFAULT_PLATFOR
                 ("%s\n%s\n%s\n%s\n" %
                  (platform, soc["board"], soc["soc"], soc["cpu"])).encode())
     fs.add_file("/SRTOS/DEFAULT", b"srtos".ljust(16, b"\x00"))
-    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 4.0.1 (FastBoot + Tegra 4 Ultimate)\n"
+    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 4.0.2 (FastBoot Extracted USB)\n"
                                    "built %s\n" % time.strftime("%Y-%m-%d %H:%M:%S")
                                    ).encode())
 
@@ -755,6 +802,12 @@ def main(argv=None):
         digest = hashlib.sha256(data).hexdigest()
         manifest.append("%-18s %10d bytes  sha256 %s" % (name, len(data), digest))
         print("  %-18s %10d bytes" % (name, len(data)))
+
+    zip_out = os.path.join(args.out, "SurfaceRT_OS-USB-FILES.zip")
+    build_usb_files_zip(zip_out, loader, kernel, modules, args.platform,
+                        firmware_dir=args.firmware_dir,
+                        wifi_ssid=args.wifi_ssid, wifi_pass=args.wifi_pass)
+    print("  %-18s %10d bytes" % ("USB-FILES.zip", os.path.getsize(zip_out)))
 
     if args.usb_package:
         pkg = emit_usb_package(args.out, args.platform,
