@@ -58,6 +58,7 @@ static void status_line(const char *fmt, ...)
     va_end(ap);
     fb_fill_rect(0, 0, fb_width(), 18, 0x00101820);
     fb_draw_text(4, 5, buf, 0x0060E0FF, 0, 1);
+    fb_present();
 }
 
 static void idle_screen(void)
@@ -437,6 +438,7 @@ static void disp_app_draw_overlay(void)
 
     fb_draw_box(w - 102, 4, 94, 24, 0x0040C890, 0x00102820);
     fb_draw_text(w - 92, 12, "REFRESH", 0x00FFFFFF, 0, 1);
+    fb_present();
 }
 
 static void disp_app_enter(void)

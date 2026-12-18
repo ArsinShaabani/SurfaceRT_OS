@@ -69,6 +69,7 @@ static void paint_draw_toolbar(void)
 
     fb_draw_round_card(732, 84, 98, 38, 8, 0x00E74C3C, 0x00341414, 0x00220C0C);
     fb_draw_text(756, 96, "CLEAR", 0x00FFFFFF, 0, 1);
+    fb_present();
 }
 
 static void paint_draw(void)
@@ -141,6 +142,7 @@ static void paint_touch(u16 x, u16 y, int pressed, u8 gesture)
         }
         g_prev_x = (int)x;
         g_prev_y = (int)y;
+        fb_present();
     }
 }
 

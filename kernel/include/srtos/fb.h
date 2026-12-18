@@ -20,6 +20,14 @@ struct fb_surface {
 };
 
 void fb_init(const struct srt_framebuffer *info);
+void fb_enable_backbuffer(void);
+int fb_has_backbuffer(void);
+void fb_present(void);
+void fb_present_rect(u32 x, u32 y, u32 w, u32 h);
+void fb_cursor_update(u32 x, u32 y, int visible);
+void fb_gfx_stats(u32 *last_present_us, u32 *presents, int *vsync_ok);
+int dc_wait_vsync(u32 timeout_ms);
+const char *dc_gfx_status_str(void);
 int fb_available(void);
 struct fb_surface *fb_get(void);
 u32 fb_width(void);

@@ -7,6 +7,8 @@
  */
 #include <srtos/fb.h>
 #include <srtos/kernel.h>
+#include <srtos/mm.h>
+#include <srtos/clock.h>
 #include <srtos/console.h>
 #include <srtos/string.h>
 #include <srtos/arch.h>
@@ -15,8 +17,83 @@
 #define FONT_H 7
 
 struct fb_surface g_fb;
+static u32 *g_back;           /* L2-cached Write-Back shadow framebuffer */
 static int g_ready;
 static int g_console_enabled = 1;
+static u32 g_dx0, g_dy0, g_dx1, g_dy1;
+static int g_dirty;
+static u32 g_last_present_us;
+static u32 g_presents;
+static int g_cur_vis;
+static u32 g_cur_x, g_cur_y;
+
+static inline u32 *fb_target(void)
+{
+    return g_back ? g_back : g_fb.pixels;
+}
+
+static inline void fb_mark_dirty(u32 x, u32 y, u32 w, u32 h)
+{
+    u32 x1, y1;
+    if (!g_back || !w || !h) return;
+    x1 = x + w;
+    y1 = y + h;
+    if (x1 > g_fb.width) x1 = g_fb.width;
+    if (y1 > g_fb.height) y1 = g_fb.height;
+    if (!g_dirty) {
+        g_dx0 = x; g_dy0 = y; g_dx1 = x1; g_dy1 = y1;
+        g_dirty = 1;
+    } else {
+        if (x < g_dx0) g_dx0 = x;
+        if (y < g_dy0) g_dy0 = y;
+        if (x1 > g_dx1) g_dx1 = x1;
+        if (y1 > g_dy1) g_dy1 = y1;
+    }
+}
+
+/* Cortex-A15 32-byte (8-word) burst fill for L2-cached RAM & WC VRAM */
+static void fast_fill32(u32 *dst, u32 count, u32 px)
+{
+#if defined(__arm__)
+    while (count >= 8u) {
+        __asm__ __volatile__(
+            "mov r4, %2\n\t"
+            "mov r5, %2\n\t"
+            "mov r6, %2\n\t"
+            "mov r7, %2\n\t"
+            "stmia %0!, {r4, r5, r6, r7}\n\t"
+            "stmia %0!, {r4, r5, r6, r7}\n\t"
+            : "+r"(dst)
+            : "0"(dst), "r"(px)
+            : "r4", "r5", "r6", "r7", "memory");
+        count -= 8u;
+    }
+#endif
+    while (count--) {
+        *dst++ = px;
+    }
+}
+
+/* Cortex-A15 32-byte (8-word) burst copy: L2-cached backbuffer -> WC VRAM */
+static void fast_copy32(u32 *dst, const u32 *src, u32 count)
+{
+#if defined(__arm__)
+    while (count >= 8u) {
+        __asm__ __volatile__(
+            "ldmia %1!, {r4, r5, r6, r7}\n\t"
+            "stmia %0!, {r4, r5, r6, r7}\n\t"
+            "ldmia %1!, {r4, r5, r6, r7}\n\t"
+            "stmia %0!, {r4, r5, r6, r7}\n\t"
+            : "+r"(dst), "+r"(src)
+            :
+            : "r4", "r5", "r6", "r7", "memory");
+        count -= 8u;
+    }
+#endif
+    while (count--) {
+        *dst++ = *src++;
+    }
+}
 
 /* ---------------------------------------------------------------- 5x7 font --- */
 /* One byte per column, bit 0 = top row.  Lower case maps to upper case. */
@@ -150,6 +227,75 @@ void fb_init(const struct srt_framebuffer *info)
             g_fb.format == SRT_FB_BGRX ? "BGRX" : "RGBX");
 }
 
+void fb_enable_backbuffer(void)
+{
+    u32 bytes, pages;
+    u32 *buf;
+    if (!g_ready || g_back) {
+        return;
+    }
+    bytes = g_fb.stride * g_fb.height * 4u;
+    pages = (bytes + PAGE_SIZE - 1u) / PAGE_SIZE;
+    buf = (u32 *)pmm_alloc_pages(pages);
+    if (!buf) {
+        pr_warn("fb: backbuffer alloc (%u KiB) failed, staying direct\n",
+                bytes / 1024u);
+        return;
+    }
+    /* Copy current live screen into cached backbuffer seamlessly */
+    memcpy(buf, g_fb.pixels, bytes);
+    g_back = buf;
+    g_dirty = 0;
+    pr_info("fb: L2-cached backbuffer active (%u KiB @ 0x%08x, 32B burst blit)\n",
+            bytes / 1024u, (u32)(uptr)g_back);
+}
+
+int fb_has_backbuffer(void) { return g_back != 0; }
+
+void fb_present_rect(u32 x, u32 y, u32 w, u32 h)
+{
+    u32 row;
+    u64 t0;
+    if (!g_ready || !g_back || !w || !h) {
+        return;
+    }
+    if (x >= g_fb.width || y >= g_fb.height) return;
+    if (x + w > g_fb.width) w = g_fb.width - x;
+    if (y + h > g_fb.height) h = g_fb.height - y;
+
+    t0 = clock_uptime_us();
+    for (row = 0; row < h; row++) {
+        u32 off = (y + row) * g_fb.stride + x;
+        fast_copy32(g_fb.pixels + off, g_back + off, w);
+    }
+    fb_flush();
+    g_last_present_us = (u32)(clock_uptime_us() - t0);
+    g_presents++;
+}
+
+void fb_present(void)
+{
+    if (!g_ready || !g_back || !g_dirty) {
+        return;
+    }
+    /* Wait for hardware VSync on large full-screen blits for tear-free frames */
+    if ((g_dy1 - g_dy0) > (g_fb.height / 2u)) {
+        (void)dc_wait_vsync(18u);
+    }
+    fb_present_rect(g_dx0, g_dy0, g_dx1 - g_dx0, g_dy1 - g_dy0);
+    g_dirty = 0;
+    if (g_cur_vis) {
+        fb_cursor_update(g_cur_x, g_cur_y, 1);
+    }
+}
+
+void fb_gfx_stats(u32 *last_present_us, u32 *presents, int *vsync_ok)
+{
+    if (last_present_us) *last_present_us = g_last_present_us;
+    if (presents) *presents = g_presents;
+    if (vsync_ok) *vsync_ok = g_back ? 1 : 0;
+}
+
 int fb_available(void) { return g_ready; }
 struct fb_surface *fb_get(void) { return &g_fb; }
 u32 fb_width(void) { return g_fb.width; }
@@ -166,26 +312,23 @@ void fb_putpixel(u32 x, u32 y, u32 argb)
     if (!g_ready || x >= g_fb.width || y >= g_fb.height) {
         return;
     }
-    g_fb.pixels[(uptr)y * g_fb.stride + x] = fb_pack(argb);
+    fb_target()[(uptr)y * g_fb.stride + x] = fb_pack(argb);
+    fb_mark_dirty(x, y, 1u, 1u);
 }
 
 void fb_hline(u32 x, u32 y, u32 w, u32 argb)
 {
     u32 px, *row;
-    if (!g_ready || y >= g_fb.height) {
-        return;
-    }
-    if (x >= g_fb.width) {
+    if (!g_ready || y >= g_fb.height || x >= g_fb.width || !w) {
         return;
     }
     if (x + w > g_fb.width) {
         w = g_fb.width - x;
     }
     px = fb_pack(argb);
-    row = g_fb.pixels + (uptr)y * g_fb.stride + x;
-    while (w--) {
-        *row++ = px;
-    }
+    row = fb_target() + (uptr)y * g_fb.stride + x;
+    fast_fill32(row, w, px);
+    fb_mark_dirty(x, y, w, 1u);
 }
 
 void fb_fill_rect(u32 x, u32 y, u32 w, u32 h, u32 argb)
@@ -220,15 +363,19 @@ int fb_blit_raw(u32 x, u32 y, u32 w, u32 h, const void *pixels, u32 stride,
         h = g_fb.height - y;
     }
     for (row = 0; row < h; row++) {
-        u32 *dst = g_fb.pixels + (uptr)(y + row) * g_fb.stride + x;
+        u32 *dst = fb_target() + (uptr)(y + row) * g_fb.stride + x;
         const u32 *s = src + (uptr)row * stride;
         if (format == g_fb.format) {
-            memcpy(dst, s, w * 4);
+            fast_copy32(dst, s, w);
         } else {
             for (col = 0; col < w; col++) {
                 dst[col] = fb_pack(s[col]);
             }
         }
+    }
+    fb_mark_dirty(x, y, w, h);
+    if (g_back) {
+        fb_present_rect(x, y, w, h);
     }
     return 0;
 }
@@ -560,7 +707,7 @@ void fb_draw_icon(u32 x, u32 y, u32 size, const char *badge, u32 accent)
     }
 }
 
-void fb_draw_cursor(u32 x, u32 y)
+void fb_cursor_update(u32 x, u32 y, int visible)
 {
     static const char *const arrow[16] = {
         "X",
@@ -582,16 +729,34 @@ void fb_draw_cursor(u32 x, u32 y)
     };
     u32 r, c;
     if (!g_ready) return;
-    for (r = 0; r < 16u; r++) {
+
+    /* Restore old 16x16 cursor background directly from L2-cached backbuffer! */
+    if (g_cur_vis && g_back) {
+        fb_present_rect(g_cur_x, g_cur_y, 12u, 16u);
+    }
+    g_cur_x = x;
+    g_cur_y = y;
+    g_cur_vis = visible ? 1 : 0;
+    if (!visible) return;
+
+    /* Draw crisp cursor directly to live VRAM (zero full-screen redraw!) */
+    for (r = 0; r < 16u && y + r < g_fb.height; r++) {
         const char *row = arrow[r];
-        for (c = 0; row[c]; c++) {
+        for (c = 0; row[c] && x + c < g_fb.width; c++) {
+            u32 off = (y + r) * g_fb.stride + (x + c);
             if (row[c] == 'X') {
-                fb_putpixel(x + c, y + r, 0x00000000);
+                g_fb.pixels[off] = fb_pack(0x00000000);
             } else if (row[c] == '.') {
-                fb_putpixel(x + c, y + r, 0x00FFFFFF);
+                g_fb.pixels[off] = fb_pack(0x00FFFFFF);
             }
         }
     }
+    fb_flush();
+}
+
+void fb_draw_cursor(u32 x, u32 y)
+{
+    fb_cursor_update(x, y, 1);
 }
 
 void fb_console_set_enabled(int enabled)
@@ -652,16 +817,17 @@ static void fb_console_putc(char c)
 void fb_console_scroll(void)
 {
     u32 y;
+    u32 *tgt = fb_target();
     if (!g_ready) {
         return;
     }
-    /* move everything up by one text row (memmove within the framebuffer) */
     for (y = 0; y + CHAR_H < g_rows * CHAR_H; y++) {
-        memcpy(g_fb.pixels + (uptr)y * g_fb.stride,
-               g_fb.pixels + (uptr)(y + CHAR_H) * g_fb.stride,
-               g_fb.width * 4);
+        fast_copy32(tgt + (uptr)y * g_fb.stride,
+                    tgt + (uptr)(y + CHAR_H) * g_fb.stride,
+                    g_fb.width);
     }
     fb_fill_rect(0, (g_rows - 1) * CHAR_H, g_fb.width, CHAR_H, g_bg);
+    fb_mark_dirty(0, 0, g_fb.width, g_rows * CHAR_H);
 }
 
 void fb_console_clear(void)
@@ -670,6 +836,7 @@ void fb_console_clear(void)
         return;
     }
     fb_clear(g_bg);
+    fb_present();
     g_col = g_row = 0;
 }
 
@@ -679,6 +846,7 @@ static void fb_console_write(const char *s, u32 len)
     for (i = 0; i < len; i++) {
         fb_console_putc(s[i]);
     }
+    fb_present();
     fb_flush();
 }
 

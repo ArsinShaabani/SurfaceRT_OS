@@ -260,17 +260,23 @@ static inline int tegra_i2c_clk_id(int bus)
 #define SDHCI_HOST_VERSION   0xFE
 
 /* ------------------------------------------------------------------- DC ---- */
-#define TEGRA_DC_BASE(n)     ((n) ? 0x54240000u : 0x54200000u)
+#define TEGRA_DC_BASE(n)             ((n) ? 0x54240000u : 0x54200000u)
 /* Tegra DC registers are 32-bit word-indexed (byte offset = reg_idx * 4). */
-#define DC_CMD_STATE_ACCESS          0x040
-#define DC_CMD_STATE_CONTROL         0x041
 #define DC_CMD_DISPLAY_COMMAND       0x032
+#define DC_CMD_INT_STATUS            0x037 /* TRM p.1950: BIT(2) = V_BLANK_INT */
+#define DC_CMD_INT_MASK              0x038 /* TRM p.1950 */
+#define DC_CMD_STATE_ACCESS          0x040
+#define DC_CMD_STATE_CONTROL         0x041 /* TRM p.1959: ACT_REQ / UPDATE */
 #define DC_CMD_DISPLAY_WINDOW_HEADER 0x042
 #define DC_WIN_WIN_OPTIONS           0x700
 #define DC_WIN_COLOR_DEPTH           0x703
 #define DC_WIN_POSITION              0x704
 #define DC_WIN_SIZE                  0x705
 #define DC_WIN_BUF_ADDR              0x800
+
+#define TEGRA_CLK_2D                 21 /* TRM p.282: CLK_OUT_ENB_L BIT(21) */
+#define TEGRA_CLK_3D                 24 /* TRM p.281: CLK_OUT_ENB_L BIT(24) */
+#define TEGRA_CLK_HOST1X             28 /* TRM p.281: CLK_OUT_ENB_L BIT(28) */
 
 /* ------------------------------------------------------------------ USB ---- */
 #define TEGRA_USB_BASE(n)         (0x7D000000u + (u32)(n) * 0x4000u)

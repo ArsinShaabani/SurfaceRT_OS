@@ -209,6 +209,7 @@ static void cal_touch(u16 x, u16 y, int pressed, u8 gesture)
         }
         g_prev_x = (int)x;
         g_prev_y = (int)y;
+        fb_present();
     }
 }
 

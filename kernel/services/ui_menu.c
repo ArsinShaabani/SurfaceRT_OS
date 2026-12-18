@@ -204,6 +204,7 @@ static void sys_show_busy(const char *txt)
     if (!fb_available()) return;
     fb_draw_round_card(36, 476, 680, 44, 10, 0x00FFDD00, 0x002A2208, 0x001A1404);
     fb_draw_text(54, 490, txt, 0x00FFEE60, 0, 2);
+    fb_present();
 }
 
 int sys_restore_windows_boot(char *msg, size_t cap)
@@ -691,9 +692,10 @@ static void draw_current_screen(void)
     } else {
         draw_home_launcher();
     }
+    fb_present();
     input_get_mouse_state(&mx, &my, &mb, &mact);
     if (mact) {
-        fb_draw_cursor(mx, my);
+        fb_cursor_update(mx, my, 1);
     }
 }
 
@@ -790,7 +792,7 @@ void ui_menu_thread(void *arg)
                              : ev.code;
                 if (is_mouse) {
                     prev_mouse_down = pressed;
-                    app_request_redraw();
+                    fb_cursor_update(ev.x, ev.y, 1);
                 }
                 if (!g_menu_open) {
                     if (is_click_release) {
@@ -882,6 +884,7 @@ void ui_menu_thread(void *arg)
         act = app_active();
         if (g_menu_open && act && act->on_tick) {
             act->on_tick(now);
+            fb_present();
         }
 
         if (g_menu_open && app_consume_redraw()) {

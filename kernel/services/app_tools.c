@@ -145,6 +145,15 @@ static void tools_draw(void)
         snprintf(line, sizeof(line), "Touch      : %s", touch_status_str());
         fb_draw_text(32, y, line, 0x0080E0FF, 0, 2); y += 32;
 
+        {
+            u32 pus = 0, pcnt = 0;
+            int bb = 0;
+            fb_gfx_stats(&pus, &pcnt, &bb);
+            snprintf(line, sizeof(line), "Graphics   : %s (blit %u us, %u frames)",
+                     dc_gfx_status_str(), pus, pcnt);
+            fb_draw_text(32, y, line, 0x0060F0B0, 0, 2); y += 32;
+        }
+
         snprintf(line, sizeof(line), "Storage    : %d block dev(s) | GR2D@0x%08x | AHUB@0x%08x",
                  block_count(), TEGRA_GR2D_BASE, TEGRA_AHUB_BASE);
         fb_draw_text(32, y, line, 0x00D0E4F8, 0, 2); y += 44;

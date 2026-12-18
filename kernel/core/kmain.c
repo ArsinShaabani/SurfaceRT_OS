@@ -15,6 +15,7 @@
 #include <srtos/platform.h>
 #include <srtos/svc.h>
 #include <srtos/soc.h>
+#include <srtos/fb.h>
 
 #define HEAP_PAGES 4096u /* 16 MiB kernel heap */
 
@@ -66,6 +67,7 @@ void kmain(const struct srt_bootinfo *bi)
     }
     banner(bi);
     pmm_init(bi);
+    fb_enable_backbuffer();
 
     heap = pmm_alloc_pages(HEAP_PAGES);
     if (!heap) {
