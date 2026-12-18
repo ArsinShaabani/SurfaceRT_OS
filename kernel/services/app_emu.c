@@ -301,11 +301,9 @@ static int is_rom_filename(const char *name)
     return 0;
 }
 
-static void scan_roms_dir(void)
+static void scan_one_rom_dir(const char *dir_path)
 {
-    g_rom_count = 0;
-    struct vfs_node *dir = vfs_lookup("/ROMS");
-    if (!dir) dir = vfs_lookup("/roms");
+    struct vfs_node *dir = vfs_lookup(dir_path);
     if (!dir || !dir->ops.readdir) return;
 
     char name[VFS_NAME_MAX];
@@ -315,11 +313,20 @@ static void scan_roms_dir(void)
         if (ty != VFS_FILE || !is_rom_filename(name)) continue;
         struct rom_entry *e = &g_roms[g_rom_count++];
         strlcpy(e->name, name, sizeof(e->name));
-        snprintf(e->path, sizeof(e->path), "/ROMS/%s", name);
+        snprintf(e->path, sizeof(e->path), "%s/%s", dir_path, name);
         e->size = sz;
         e->is_gb = gb_is_rom(NULL, sz, name);
         e->kind = rom_detect_kind(NULL, sz, name);
     }
+}
+
+static void scan_roms_dir(void)
+{
+    g_rom_count = 0;
+    scan_one_rom_dir("/ROMS");
+    if (g_rom_count == 0) scan_one_rom_dir("/roms");
+    scan_one_rom_dir("/usb/ROMS");
+    if (g_rom_count == 0) scan_one_rom_dir("/usb/roms");
     if (g_rom_sel >= g_rom_count) g_rom_sel = 0;
 }
 

@@ -278,7 +278,11 @@ static void tools_touch(u16 x, u16 y, int pressed, u8 gesture)
             app_request_redraw();
         }
     } else if (g_tab == 1 && ui_hit_rect(x, y, 32, 140, 260, 44)) {
-        (void)wlan_scan(0, 0);
+        if (wlan_is_ready()) {
+            (void)wlan_scan(0, 0);
+        } else {
+            (void)wlan_reload();
+        }
         app_request_redraw();
     } else if (g_tab == 3 && ui_hit_rect(x, y, 32, 340, 260, 64)) {
         g_selftest_fails = selftest_run_all(0);

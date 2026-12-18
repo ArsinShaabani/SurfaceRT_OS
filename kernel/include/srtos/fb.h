@@ -59,6 +59,8 @@ void fb_draw_icon(u32 x, u32 y, u32 size, const char *badge, u32 accent);
 void fb_draw_cursor(u32 x, u32 y);
 int fb_set_backlight(int percent);
 int fb_get_backlight(void);
+int fb_set_screen_power(int on);
+int fb_is_screen_on(void);
 
 /* Console on the framebuffer */
 void fb_register_console(void);

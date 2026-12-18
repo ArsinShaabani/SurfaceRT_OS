@@ -877,9 +877,14 @@ static void load_and_jump(void)
     }
     strlcpy(bi->loader_version, LOADER_VERSION, sizeof(bi->loader_version));
 
-    /* Skip slow 521-700 KiB Wi-Fi firmware preload in UEFI (kernel mounts FAT32
-     * via fast 4-bit SDMMC and loads firmware blobs directly in milliseconds!).
-     * Only preload tiny WIFI.CFG (<100 bytes). */
+    /* Preload Wi-Fi firmware into RAM so wlan0 always has 88W8797/SD8897
+     * firmware ready immediately even when internal eMMC holds Windows ESP. */
+    preload_file_to_pages("\\FIRMWARE\\88W8797.BIN", &bi->wifi_fw_phys,
+                          &bi->wifi_fw_size);
+    if (!bi->wifi_fw_phys) {
+        preload_file_to_pages("\\FIRMWARE\\SD8897.BIN", &bi->wifi_fw_phys,
+                              &bi->wifi_fw_size);
+    }
     preload_file_to_pages("\\SRTOS\\WIFI.CFG", &bi->wifi_cfg_phys,
                           &bi->wifi_cfg_size);
 

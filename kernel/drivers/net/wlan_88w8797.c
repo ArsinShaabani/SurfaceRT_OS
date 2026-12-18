@@ -522,14 +522,18 @@ static int load_fw_file(u8 *buf, u32 max_sz, u32 *out_sz, const char **used_path
 {
     static const char *const paths_87xx[] = {
         "/firmware/88w8797.bin",
+        "/usb/firmware/88w8797.bin",
         "/firmware/sd8797_uapsta.bin",
         "/firmware/sd8897.bin",
+        "/usb/firmware/sd8897.bin",
         "/firmware/sd8897_uapsta.bin",
     };
     static const char *const paths_8897[] = {
         "/firmware/sd8897.bin",
+        "/usb/firmware/sd8897.bin",
         "/firmware/sd8897_uapsta.bin",
         "/firmware/88w8797.bin",
+        "/usb/firmware/88w8797.bin",
         "/firmware/sd8797_uapsta.bin",
     };
     const struct srt_bootinfo *bi = bootinfo();
@@ -644,6 +648,8 @@ static int prog_firmware_w_helper(void)
     return -1;
 }
 
+static volatile int g_sdio_cmd_busy;
+
 static int send_host_cmd(u8 *pkt, u32 len, u8 *rsp_buf, u32 *rsp_len_out)
 {
     u32 port = W.reg->new_mode ? (W.ioport | 0x8000u) : W.ioport;
@@ -655,8 +661,10 @@ static int send_host_cmd(u8 *pkt, u32 len, u8 *rsp_buf, u32 *rsp_len_out)
     if (len > sizeof(g_sdio_xfer)) {
         return -1;
     }
+    g_sdio_cmd_busy = 1;
     if (sdio_cmd53_fn(SDIO_HOST_INDEX, 1u, 1, 1, port, pkt, blocks,
                       SDIO_BLOCK_SZ) != 0) {
+        g_sdio_cmd_busy = 0;
         return -1;
     }
 
@@ -669,9 +677,10 @@ static int send_host_cmd(u8 *pkt, u32 len, u8 *rsp_buf, u32 *rsp_len_out)
             }
         }
         if ((u32)clock_uptime_ms() - start > 1500u) {
+            g_sdio_cmd_busy = 0;
             return -1;
         }
-        mdelay(5);
+        msleep(5);
     }
 
     if (W.reg->new_mode) {
@@ -696,8 +705,10 @@ static int send_host_cmd(u8 *pkt, u32 len, u8 *rsp_buf, u32 *rsp_len_out)
 
     if (sdio_cmd53_fn(SDIO_HOST_INDEX, 1u, 0, 1, port, rsp_buf,
                       rlen / SDIO_BLOCK_SZ, SDIO_BLOCK_SZ) != 0) {
+        g_sdio_cmd_busy = 0;
         return -1;
     }
+    g_sdio_cmd_busy = 0;
     if (rsp_len_out) {
         u16 pkt_sz = get_le16(rsp_buf);
         *rsp_len_out = (pkt_sz > 4u && pkt_sz <= rlen) ? (pkt_sz - 4u) : (rlen - 4u);
@@ -756,7 +767,7 @@ static void wlan_rx_thread(void *arg)
     static u8 rxbuf[2048] __aligned(4);
     (void)arg;
     for (;;) {
-        if (W.fw_ready) {
+        if (W.fw_ready && !g_sdio_cmd_busy) {
             u8 isr = 0, rd0 = 0;
             if (fn1_rd(W.reg->int_status, &isr) == 0 && (isr & BIT(0))) {
                 if (fn1_rd(W.reg->rd_bitmap_l, &rd0) == 0 && rd0) {

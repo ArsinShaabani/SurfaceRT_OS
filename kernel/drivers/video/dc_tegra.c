@@ -22,6 +22,7 @@ static int g_vsync_working;
 static int g_gr2d_clk;
 static int g_host1x_clk;
 static int g_backlight_pct = 80;
+static int g_screen_on = 1;
 static char g_gfx_status[96] = "simplefb";
 
 static inline u32 dc_rd(u32 reg_idx)
@@ -123,6 +124,33 @@ int fb_set_backlight(int percent)
 int fb_get_backlight(void)
 {
     return g_backlight_pct;
+}
+
+int fb_is_screen_on(void)
+{
+    return g_screen_on;
+}
+
+int fb_set_screen_power(int on)
+{
+    g_screen_on = on ? 1 : 0;
+    if (!on) {
+        /* Blank framebuffer first, then cut PWM0 + Backlight Enable GPIO */
+        fb_clear(0x00000000u);
+        fb_present();
+        if (tegra_dev_accessible(TEGRA_CLK_PWM)) {
+            writel(0u, TEGRA_PWM_BASE + PWM_CSR(0));
+        }
+#ifdef PLATFORM_GPIO_BL_EN
+        gpio_direction_output(PLATFORM_GPIO_BL_EN, 0);
+#endif
+    } else {
+#ifdef PLATFORM_GPIO_BL_EN
+        gpio_direction_output(PLATFORM_GPIO_BL_EN, 1);
+#endif
+        (void)fb_set_backlight(g_backlight_pct);
+    }
+    return 0;
 }
 
 void dc_dump(void)

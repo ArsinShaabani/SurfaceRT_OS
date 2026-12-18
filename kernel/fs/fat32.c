@@ -480,12 +480,28 @@ int fat32_mount(struct block_device *bd, u64 start_lba, const char *mountpoint)
     return 0;
 }
 
-static int fat32_try_device(struct block_device *bd)
+static int fat32_has_srtos(struct fat32_fs *fs)
+{
+    u8 ent[32];
+    if (!fs) return 0;
+    return fat_find(fs, 0, "SRTOS", ent) == 0;
+}
+
+static int fat32_try_device_at(struct block_device *bd, const char *mp,
+                               int require_srtos)
 {
     int n, i, mounted = 0;
 
-    if (fat32_mount(bd, 0, "/") == 0) {
-        return 0; /* superfloppy: the file system starts at LBA 0 */
+    if (fat32_mount(bd, 0, mp) == 0) {
+        if (!require_srtos || (g_nr_mounts > 0 && fat32_has_srtos(g_mounts[g_nr_mounts - 1]))) {
+            return 0; /* superfloppy: the file system starts at LBA 0 */
+        }
+        /* Not an SRTOS volume; unmount so we can keep searching */
+        g_nr_mounts--;
+        vfs_unmount(mp);
+        kfree(g_mounts[g_nr_mounts]->window);
+        kfree(g_mounts[g_nr_mounts]);
+        g_mounts[g_nr_mounts] = 0;
     }
     n = part_scan(bd);
     for (i = 0; i < n; i++) {
@@ -493,15 +509,27 @@ static int fat32_try_device(struct block_device *bd)
         if (!p) {
             continue;
         }
-        if (!mounted && (p->esp || p->index == 1)) {
-            if (fat32_mount(bd, p->start_lba, "/") == 0) {
+        if (!mounted) {
+            if (fat32_mount(bd, p->start_lba, mp) == 0) {
+                if (require_srtos && g_nr_mounts > 0 &&
+                    !fat32_has_srtos(g_mounts[g_nr_mounts - 1])) {
+                    g_nr_mounts--;
+                    vfs_unmount(mp);
+                    kfree(g_mounts[g_nr_mounts]->window);
+                    kfree(g_mounts[g_nr_mounts]);
+                    g_mounts[g_nr_mounts] = 0;
+                    continue;
+                }
                 mounted = 1;
+                if (strcmp(mp, "/") != 0) {
+                    return 0;
+                }
                 continue;
             }
         }
         /* Any further FAT partition is exported at /install so that the
          * installer can find the disk image that ships on the USB stick. */
-        if (mounted) {
+        if (mounted && strcmp(mp, "/") == 0) {
             if (fat32_mount(bd, p->start_lba, "/install") == 0) {
                 pr_info("fat32: partition %d mounted at /install\n", p->index);
                 return 0;
@@ -511,22 +539,52 @@ static int fat32_try_device(struct block_device *bd)
     return mounted ? 0 : -1;
 }
 
-/* Mounts the first FAT32 partition found, preferring the internal eMMC. */
+int fat32_mount_extra(struct block_device *bd, const char *mp)
+{
+    int i;
+    if (!bd || !mp || g_nr_mounts >= MAX_FAT_MOUNTS) {
+        return -1;
+    }
+    for (i = 0; i < g_nr_mounts; i++) {
+        if (g_mounts[i] && strcmp(g_mounts[i]->mountpoint, mp) == 0) {
+            return 0; /* already mounted */
+        }
+    }
+    return fat32_try_device_at(bd, mp, 0);
+}
+
+/* Mounts the best FAT32 partition at `/`: prefers whichever block device
+ * (USB stick, microSD, or internal eMMC) actually holds `/SRTOS`, then falls
+ * back to the first valid FAT32 volume found. */
 int fat32_mount_root(void)
 {
+    static const char *const order[3] = { "usbblk0", "mmcblk1", "mmcblk0" };
     int i, n = block_count();
 
-    /* eMMC first, then microSD, then USB mass storage */
-    for (i = 0; i < n; i++) {
-        struct block_device *bd = block_get("mmcblk0");
-        if (bd && fat32_try_device(bd) == 0) {
+    /* Pass 1: find a volume that actually contains /SRTOS (boot media!) */
+    for (i = 0; i < 3; i++) {
+        struct block_device *bd = block_get(order[i]);
+        if (bd && fat32_try_device_at(bd, "/", 1) == 0) {
             return 0;
         }
-        break;
     }
     for (i = 0; i < n; i++) {
         struct block_device *bd = block_get_index(i);
-        if (bd && fat32_try_device(bd) == 0) {
+        if (bd && fat32_try_device_at(bd, "/", 1) == 0) {
+            return 0;
+        }
+    }
+
+    /* Pass 2: fallback to any valid FAT32 partition */
+    for (i = 0; i < 3; i++) {
+        struct block_device *bd = block_get(order[i]);
+        if (bd && fat32_try_device_at(bd, "/", 0) == 0) {
+            return 0;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        struct block_device *bd = block_get_index(i);
+        if (bd && fat32_try_device_at(bd, "/", 0) == 0) {
             return 0;
         }
     }

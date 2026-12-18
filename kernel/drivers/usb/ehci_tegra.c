@@ -19,9 +19,18 @@
 #include <srtos/gpio.h>
 #include <srtos/soc.h>
 #include <srtos/usb.h>
+#include <srtos/block.h>
+
+int fat32_mount_extra(struct block_device *bd, const char *mp);
 
 #define USB_TIMEOUT_MS 200u
 #define TEGRA_EHCI_USBMODE 0x68u
+/* Tegra 4 TRM §23.9.8 / §23.9.13 UTMIP PHY registers (relative to USB base) */
+#define TEGRA_USB_SUSP_CTRL     0x400u
+#define TEGRA_UTMIP_XCVR_CFG0   0x808u
+#define TEGRA_UTMIP_BIAS_CFG0   0x80Cu
+#define TEGRA_UTMIP_XCVR_CFG1   0x838u
+#define TEGRA_UTMIP_BIAS_CFG1   0x83Cu
 
 struct __packed qtd {
     u32 next;
@@ -63,6 +72,21 @@ static u8 g_pad_toggle;
 static struct usb_net_info g_net_info;
 static int g_dev0_mps = 8;
 static char g_usb_status[96] = "not probed";
+
+/* USB Mass Storage (Bulk-Only Transport / SCSI) state */
+static int g_msc_addr = -1;
+static u8 g_msc_ep_in, g_msc_ep_out;
+static u16 g_msc_in_mps = 512, g_msc_out_mps = 512;
+static u8 g_msc_in_tog, g_msc_out_tog;
+static u32 g_msc_tag = 1;
+static struct block_device g_msc_bd;
+static int g_msc_registered;
+
+/* Active EHCI controller pool so hotplug polls ALL ports (USB3, USB1, USB2) */
+static uptr g_pool_bases[3];
+static int g_pool_ids[3];
+static int g_pool_count;
+static int g_active_pool = -1;
 
 const char *usb_status_str(void)
 {
@@ -366,10 +390,23 @@ static int usb_scan_configuration(int addr, int mps, const u8 *cfg, u32 len)
                        ifd->endpoints >= 2) {
                 net_data_iface = iface;
                 net_data_alt = alt;
+            } else if (cls == 0x08 && sub == 0x06 && proto == 0x50) {
+                pr_info("usb: Mass Storage BOT interface %d\n", iface);
             }
         } else if (dtype == 5 && pos + 7 <= len) {
             const struct usb_ep_desc *ep = (const struct usb_ep_desc *)(cfg + pos);
-            if ((ep->attributes & 0x03) == 3 && (ep->address & 0x80u) &&
+            if ((ep->attributes & 0x03) == 2 && cls == 0x08) {
+                g_msc_addr = addr;
+                if (ep->address & 0x80u) {
+                    g_msc_ep_in = ep->address & 0x0Fu;
+                    g_msc_in_mps = ep->max_packet ? ep->max_packet : 512u;
+                    g_msc_in_tog = 0;
+                } else {
+                    g_msc_ep_out = ep->address & 0x0Fu;
+                    g_msc_out_mps = ep->max_packet ? ep->max_packet : 512u;
+                    g_msc_out_tog = 0;
+                }
+            } else if ((ep->attributes & 0x03) == 3 && (ep->address & 0x80u) &&
                 cls == 0xFF && sub == 0x5D && proto == 0x01 && g_pad_addr < 0) {
                 g_pad_addr = addr;
                 g_pad_ep = ep->address & 0x0Fu;
@@ -438,6 +475,153 @@ static int usb_scan_configuration(int addr, int mps, const u8 *cfg, u32 len)
     return 0;
 }
 
+static int usb_msc_scsi(const u8 *cdb, u8 cdb_len, int dir_in,
+                        void *data, u32 data_len)
+{
+    u8 cbw[31], csw[13];
+    u32 tag = g_msc_tag++;
+    if (g_msc_addr <= 0 || !g_msc_ep_in || !g_msc_ep_out) {
+        return -1;
+    }
+    memset(cbw, 0, sizeof(cbw));
+    cbw[0] = 'U'; cbw[1] = 'S'; cbw[2] = 'B'; cbw[3] = 'C';
+    cbw[4] = (u8)(tag & 0xFFu); cbw[5] = (u8)((tag >> 8) & 0xFFu);
+    cbw[6] = (u8)((tag >> 16) & 0xFFu); cbw[7] = (u8)((tag >> 24) & 0xFFu);
+    cbw[8] = (u8)(data_len & 0xFFu); cbw[9] = (u8)((data_len >> 8) & 0xFFu);
+    cbw[10] = (u8)((data_len >> 16) & 0xFFu); cbw[11] = (u8)((data_len >> 24) & 0xFFu);
+    cbw[12] = dir_in ? 0x80u : 0x00u;
+    cbw[13] = 0; /* LUN 0 */
+    cbw[14] = cdb_len;
+    memcpy(cbw + 15, cdb, cdb_len > 16u ? 16u : cdb_len);
+
+    if (usb_bulk_xfer(g_msc_addr, g_msc_ep_out, g_msc_out_mps, 0, cbw, 31u,
+                      &g_msc_out_tog) != 31) {
+        return -1;
+    }
+    if (data_len && data) {
+        u8 *p = (u8 *)data;
+        u32 rem = data_len;
+        while (rem) {
+            u32 chunk = rem > 2048u ? 2048u : rem;
+            int got = usb_bulk_xfer(g_msc_addr,
+                                    dir_in ? g_msc_ep_in : g_msc_ep_out,
+                                    dir_in ? g_msc_in_mps : g_msc_out_mps,
+                                    dir_in, p, chunk,
+                                    dir_in ? &g_msc_in_tog : &g_msc_out_tog);
+            if (got <= 0) {
+                return -1;
+            }
+            p += (u32)got;
+            rem -= (u32)got;
+            if ((u32)got < chunk) break;
+        }
+    }
+    memset(csw, 0, sizeof(csw));
+    if (usb_bulk_xfer(g_msc_addr, g_msc_ep_in, g_msc_in_mps, 1, csw, 13u,
+                      &g_msc_in_tog) < 13) {
+        return -1;
+    }
+    if (csw[0] != 'U' || csw[1] != 'S' || csw[2] != 'B' || csw[3] != 'S' ||
+        csw[12] != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int usb_msc_bd_read(struct block_device *bd, u64 lba, u32 count, void *buf)
+{
+    u8 *p = (u8 *)buf;
+    (void)bd;
+    while (count) {
+        u32 n = count > 4u ? 4u : count;
+        u8 cdb[10];
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x28u; /* SCSI READ(10) */
+        cdb[2] = (u8)((lba >> 24) & 0xFFu);
+        cdb[3] = (u8)((lba >> 16) & 0xFFu);
+        cdb[4] = (u8)((lba >> 8) & 0xFFu);
+        cdb[5] = (u8)(lba & 0xFFu);
+        cdb[7] = (u8)((n >> 8) & 0xFFu);
+        cdb[8] = (u8)(n & 0xFFu);
+        if (usb_msc_scsi(cdb, 10u, 1, p, n * 512u) != 0) {
+            return -1;
+        }
+        lba += n;
+        count -= n;
+        p += n * 512u;
+    }
+    return 0;
+}
+
+static int usb_msc_bd_write(struct block_device *bd, u64 lba, u32 count,
+                            const void *buf)
+{
+    const u8 *p = (const u8 *)buf;
+    (void)bd;
+    while (count) {
+        u8 cdb[10];
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x2Au; /* SCSI WRITE(10) */
+        cdb[2] = (u8)((lba >> 24) & 0xFFu);
+        cdb[3] = (u8)((lba >> 16) & 0xFFu);
+        cdb[4] = (u8)((lba >> 8) & 0xFFu);
+        cdb[5] = (u8)(lba & 0xFFu);
+        cdb[8] = 1u;
+        if (usb_msc_scsi(cdb, 10u, 0, (void *)p, 512u) != 0) {
+            return -1;
+        }
+        lba += 1u;
+        count -= 1u;
+        p += 512u;
+    }
+    return 0;
+}
+
+static void usb_msc_attach(int hotplug)
+{
+    u8 cdb[10], cap[8], inq[36];
+    u32 last_lba = 0, blksz = 512u;
+    int t;
+    if (g_msc_addr <= 0 || !g_msc_ep_in || !g_msc_ep_out) {
+        return;
+    }
+    /* SCSI INQUIRY + TEST_UNIT_READY + READ_CAPACITY(10) */
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x12u; cdb[4] = 36u;
+    (void)usb_msc_scsi(cdb, 6u, 1, inq, 36u);
+    for (t = 0; t < 4; t++) {
+        memset(cdb, 0, sizeof(cdb));
+        if (usb_msc_scsi(cdb, 6u, 1, 0, 0) == 0) break;
+        mdelay(50);
+    }
+    memset(cdb, 0, sizeof(cdb));
+    memset(cap, 0, sizeof(cap));
+    cdb[0] = 0x25u; /* READ CAPACITY(10) */
+    if (usb_msc_scsi(cdb, 10u, 1, cap, 8u) != 0) {
+        pr_warn("usb: MSC READ_CAPACITY failed\n");
+        return;
+    }
+    last_lba = ((u32)cap[0] << 24) | ((u32)cap[1] << 16) |
+               ((u32)cap[2] << 8) | (u32)cap[3];
+    blksz = ((u32)cap[4] << 24) | ((u32)cap[5] << 16) |
+            ((u32)cap[6] << 8) | (u32)cap[7];
+    if (!blksz) blksz = 512u;
+    strlcpy(g_msc_bd.name, "usbblk0", sizeof(g_msc_bd.name));
+    g_msc_bd.block_size = blksz;
+    g_msc_bd.block_count = (u64)last_lba + 1ull;
+    g_msc_bd.read = usb_msc_bd_read;
+    g_msc_bd.write = usb_msc_bd_write;
+    if (!g_msc_registered) {
+        block_register(&g_msc_bd);
+        g_msc_registered = 1;
+    }
+    pr_info("usb: Mass Storage usbblk0 ready (%u MiB)\n",
+            (u32)((g_msc_bd.block_count * (u64)blksz) >> 20));
+    if (hotplug) {
+        (void)fat32_mount_extra(&g_msc_bd, "/usb");
+    }
+}
+
 static int usb_enumerate_port(int port)
 {
     struct usb_device_desc dev;
@@ -447,6 +631,9 @@ static int usb_enumerate_port(int port)
     g_kbd_addr = -1;
     g_mouse_addr = -1;
     g_pad_addr = -1;
+    g_msc_addr = -1;
+    g_msc_ep_in = 0;
+    g_msc_ep_out = 0;
     usb_port_power(port);
     if (!(usb_rd(EHCI_PORTSC(port)) & EHCI_PORTSC_CONN)) {
         return -1;
@@ -496,10 +683,11 @@ static int usb_enumerate_port(int port)
         (void)usb_control(1, mps, 0x21, 10, 0, (u16)g_mouse_iface, 0, 0);
     }
     snprintf(g_usb_status, sizeof(g_usb_status),
-             "%04x:%04x %s %s%s%s", dev.vendor, dev.product,
+             "%04x:%04x %s %s%s%s%s", dev.vendor, dev.product,
              g_port_speed == 2u ? "HS" : (g_port_speed == 1u ? "LS" : "FS"),
              g_kbd_addr > 0 ? "KBD " : "",
              g_mouse_addr > 0 ? "MOUSE " : "",
+             g_msc_addr > 0 ? "DISK " : "",
              g_pad_addr > 0 ? (g_pad_is_xinput ? "XBOX-PAD" : "HID-PAD") : "");
     return 0;
 }
@@ -634,18 +822,63 @@ static int usb_hotplug_enumerate(void)
             thread_create("usbhid", usb_kbd_thread, 0, 4096);
         }
     }
+    if (g_msc_addr > 0) {
+        usb_msc_attach(1);
+    }
     if (g_net_info.present) {
         (void)usb_net_init();
     }
     return 0;
 }
 
+static void tegra_utmip_phy_enable(uptr usb_base)
+{
+    u32 v, start;
+    /* Tegra 4 TRM §23.7.4.2 (p.1400, 1628, 1702-1709):
+     * Power up UTMIP pads & release UTMIP_RESET so USB3/USB1 PHY clock runs. */
+    v = readl(usb_base + TEGRA_UTMIP_XCVR_CFG0);
+    v &= ~(BIT(14) | BIT(16) | BIT(18) | BIT(21));
+    writel(v, usb_base + TEGRA_UTMIP_XCVR_CFG0);
+
+    v = readl(usb_base + TEGRA_UTMIP_BIAS_CFG0);
+    v &= ~(BIT(10) | BIT(11));
+    writel(v, usb_base + TEGRA_UTMIP_BIAS_CFG0);
+
+    v = readl(usb_base + TEGRA_UTMIP_XCVR_CFG1);
+    v &= ~(BIT(0) | BIT(2) | BIT(4));
+    writel(v, usb_base + TEGRA_UTMIP_XCVR_CFG1);
+
+    v = readl(usb_base + TEGRA_UTMIP_BIAS_CFG1);
+    v &= ~BIT(0);
+    writel(v, usb_base + TEGRA_UTMIP_BIAS_CFG1);
+
+    /* Hold UTMIP_RESET=1, enable UTMIP_PHY_ENB=1, then release UTMIP_RESET=0 */
+    v = readl(usb_base + TEGRA_USB_SUSP_CTRL);
+    v |= BIT(11) | BIT(12);
+    writel(v, usb_base + TEGRA_USB_SUSP_CTRL);
+    mdelay(1);
+    v &= ~BIT(11);
+    writel(v, usb_base + TEGRA_USB_SUSP_CTRL);
+
+    /* Pulse USB_SUSP_CLR (bit 5: 1 -> 0) and wait for USB_PHY_CLK_VALID (bit 7) */
+    writel(v | BIT(5), usb_base + TEGRA_USB_SUSP_CTRL);
+    mdelay(1);
+    writel(v & ~BIT(5), usb_base + TEGRA_USB_SUSP_CTRL);
+
+    start = (u32)clock_uptime_ms();
+    while (!(readl(usb_base + TEGRA_USB_SUSP_CTRL) & BIT(7))) {
+        if ((u32)clock_uptime_ms() - start > 40u) {
+            break;
+        }
+    }
+}
+
 static void usb_poll_thread(void *arg)
 {
-    int was_conn = (usb_rd(EHCI_PORTSC(0)) & EHCI_PORTSC_CONN) ? 1 : 0;
+    int was_conn = (g_usb_ready && (usb_rd(EHCI_PORTSC(0)) & EHCI_PORTSC_CONN)) ? 1 : 0;
     (void)arg;
     for (;;) {
-        msleep(500);
+        msleep(450);
         if (!g_usb_ready) {
             continue;
         }
@@ -653,9 +886,11 @@ static void usb_poll_thread(void *arg)
             u32 sc = usb_rd(EHCI_PORTSC(0));
             int now_conn = (sc & EHCI_PORTSC_CONN) ? 1 : 0;
             if (now_conn && !was_conn) {
-                pr_info("usb: hotplug connect (portsc=0x%08x)\n", sc);
+                pr_info("usb: hotplug connect on USB%d (portsc=0x%08x)\n",
+                        g_active_pool >= 0 ? g_pool_ids[g_active_pool] : 0, sc);
                 mdelay(50);
                 (void)usb_hotplug_enumerate();
+                was_conn = 1;
             } else if (!now_conn && was_conn) {
                 struct gamepad_state empty;
                 memset(&empty, 0, sizeof(empty));
@@ -664,8 +899,35 @@ static void usb_poll_thread(void *arg)
                 g_kbd_addr = -1;
                 g_mouse_addr = -1;
                 g_pad_addr = -1;
+                g_msc_addr = -1;
+                was_conn = 0;
+            } else if (!now_conn && g_pool_count > 1) {
+                /* Scan ALL other clocked EHCI controllers (USB3/USB1/USB2) for hotplug */
+                int k;
+                for (k = 0; k < g_pool_count; k++) {
+                    uptr cap, op;
+                    u32 caplen, psc;
+                    if (k == g_active_pool) continue;
+                    cap = g_pool_bases[k] + TEGRA_USB_CAP_OFFSET;
+                    caplen = readl(cap) & 0xFFu;
+                    if (caplen < 0x20u || caplen > 0x80u) caplen = 0x40u;
+                    op = cap + caplen;
+                    psc = readl(op + EHCI_PORTSC(0));
+                    if (psc & EHCI_PORTSC_CONN) {
+                        pr_info("usb: switching active host to USB%d (portsc=0x%08x)\n",
+                                g_pool_ids[k], psc);
+                        g_cap_base = cap;
+                        g_active_pool = k;
+                        if (usb_controller_reset() == 0 && usb_build_lists() == 0) {
+                            usb_port_power(0);
+                            mdelay(40);
+                            (void)usb_hotplug_enumerate();
+                            was_conn = 1;
+                        }
+                        break;
+                    }
+                }
             }
-            was_conn = now_conn;
         }
     }
 }
@@ -676,65 +938,78 @@ int usb_init(void)
         int id;
         int idx;
         int clk;
+        int utmip;
     } cands[3] = {
-        { 3, 2, TEGRA_CLK_USB3 },
-        { 2, 1, TEGRA_CLK_USB2 },
-        { 1, 0, TEGRA_CLK_USB1 },
+        { 3, 2, TEGRA_CLK_USB3, 1 }, /* Surface 2 full-size USB-A port (UTMIP1) */
+        { 1, 0, TEGRA_CLK_USB1, 1 }, /* Tegra USB1 OTG/Host (UTMIP0) */
+        { 2, 1, TEGRA_CLK_USB2, 0 }, /* Internal USB2/HSIC */
     };
     int i, first_ok = -1, conn_ok = -1, pos = 0;
 
     memset(g_usb_status, 0, sizeof(g_usb_status));
+    g_pool_count = 0;
+    g_active_pool = -1;
 #ifdef PLATFORM_GPIO_USB3_VBUS
     gpio_direction_output(PLATFORM_GPIO_USB3_VBUS, 1);
+    mdelay(25);
 #endif
     if (tegra_dev_accessible(TEGRA_CLK_XUSB_HOST)) {
         u32 xsc = readl(TEGRA_XUSB_BASE + 0x420u);
         u32 mux = readl(TEGRA_XUSB_PADCTL_BASE + XUSB_PADCTL_USB2_PAD_MUX);
-        /* TRM p.1649-1650: bits [3:0] select USB2 OTG Pad Port 0/1 owner
-         * (0 = SNPS/EHCI, 1 = XUSB). Route USB2 pads to EHCI so keyboards,
-         * mice, gamepads, and RNDIS work without XUSB Falcon firmware. */
+        /* TRM p.1649-1650: bits [3:0] select USB2 OTG Pad Port 0 (USB1) and
+         * Port 1 (USB3 = Surface 2 side USB port): 0 = SNPS/EHCI, 1 = XUSB. */
         if (mux & 0x0Fu) {
             writel(mux & ~0x0Fu, TEGRA_XUSB_PADCTL_BASE + XUSB_PADCTL_USB2_PAD_MUX);
-            mdelay(2);
+            mdelay(5);
             pr_info("usb: XUSB_PADCTL_USB2_PAD_MUX 0x%08x -> 0x%08x (EHCI)\n",
                     mux, mux & ~0x0Fu);
         }
         pos += snprintf(g_usb_status + pos, sizeof(g_usb_status) - (size_t)pos,
                         "XUSB(%08x) ", xsc);
-        pr_info("usb: Tegra XUSB xHCI clocked @ 0x%08x (portsc=0x%08x)\n",
-                TEGRA_XUSB_BASE, xsc);
-    } else {
-        pos += snprintf(g_usb_status + pos, sizeof(g_usb_status) - (size_t)pos,
-                        "XUSB=off ");
     }
 
+    /* Explicitly ungate & de-reset USB3 and USB1 clocks (TRM §23.7.4.1 p.1400)
+     * because Surface 2 UEFI leaves USB3 unclocked when using XUSB! */
+    tegra_clk_enable_unreset(TEGRA_CLK_USB3);
+    tegra_clk_enable_unreset(TEGRA_CLK_USB1);
+    mdelay(5);
+
     for (i = 0; i < 3; i++) {
+        uptr base = TEGRA_USB_BASE(cands[i].idx);
         uptr cap;
         u32 sc;
         if (!tegra_dev_accessible(cands[i].clk)) {
             continue;
         }
-        cap = TEGRA_USB_BASE(cands[i].idx) + TEGRA_USB_CAP_OFFSET;
+        if (cands[i].utmip) {
+            tegra_utmip_phy_enable(base);
+        }
+        cap = base + TEGRA_USB_CAP_OFFSET;
         g_cap_base = cap;
         if (usb_controller_reset() != 0) {
             continue;
         }
         usb_port_power(0);
+        mdelay(25);
         sc = usb_rd(EHCI_PORTSC(0));
+        if (g_pool_count < 3) {
+            g_pool_bases[g_pool_count] = base;
+            g_pool_ids[g_pool_count] = cands[i].id;
+            g_pool_count++;
+        }
         if (pos < (int)sizeof(g_usb_status) - 16) {
             pos += snprintf(g_usb_status + pos, sizeof(g_usb_status) - (size_t)pos,
                             "U%d=%s ", cands[i].id,
                             (sc & EHCI_PORTSC_CONN) ? "CONN" : "empty");
         }
         pr_info("usb: EHCI USB%d @ 0x%08x portsc=0x%08x (%s)\n",
-                cands[i].id, (u32)TEGRA_USB_BASE(cands[i].idx), sc,
+                cands[i].id, (u32)base, sc,
                 (sc & EHCI_PORTSC_CONN) ? "connected" : "empty");
         if (first_ok < 0) {
-            first_ok = i;
+            first_ok = g_pool_count - 1;
         }
         if ((sc & EHCI_PORTSC_CONN) && conn_ok < 0) {
-            conn_ok = i;
-            break;
+            conn_ok = g_pool_count - 1;
         }
     }
 
@@ -747,16 +1022,19 @@ int usb_init(void)
         return -1;
     }
 
-    g_cap_base = TEGRA_USB_BASE(cands[i].idx) + TEGRA_USB_CAP_OFFSET;
+    g_active_pool = i;
+    g_cap_base = g_pool_bases[i] + TEGRA_USB_CAP_OFFSET;
     if (usb_controller_reset() != 0 || usb_build_lists() != 0) {
-        pr_warn("usb: EHCI USB%d init failed\n", cands[i].id);
+        pr_warn("usb: EHCI USB%d init failed\n", g_pool_ids[i]);
         return -1;
     }
     g_usb_ready = 1;
     usb_port_power(0);
-    (void)usb_enumerate_port(0);
-    pr_info("usb: EHCI USB%d ready @ 0x%08x\n", cands[i].id,
-            (u32)(g_cap_base - TEGRA_USB_CAP_OFFSET));
+    if (usb_enumerate_port(0) == 0 && g_msc_addr > 0) {
+        usb_msc_attach(0);
+    }
+    pr_info("usb: EHCI USB%d ready @ 0x%08x (pool=%d)\n", g_pool_ids[i],
+            (u32)g_pool_bases[i], g_pool_count);
     return 0;
 }
 
@@ -803,7 +1081,8 @@ int usb_bulk_xfer(int addr, int ep, int mps, int in, void *buf, u32 len,
     dcache_clean_range((uptr)q, (uptr)q + sizeof(*q));
 
     g_ep0_qh->horiz_link = (u32)(uptr)g_async_head | BIT(1);
-    g_ep0_qh->ep_char = ((u32)(mps ? mps : 512) << 16) | BIT(14) | (2u << 12) |
+    g_ep0_qh->ep_char = ((u32)(mps ? mps : 512) << 16) | BIT(14) |
+                        ((g_port_speed & 3u) << 12) |
                         ((u32)(ep & 0x0Fu) << 8) | ((u32)addr & 0x7Fu);
     g_ep0_qh->ep_cap = (1u << 30);
     g_ep0_qh->cur_qtd = 0;

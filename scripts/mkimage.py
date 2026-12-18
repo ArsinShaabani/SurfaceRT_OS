@@ -541,7 +541,7 @@ def build_usb_files_zip(zip_path, loader, kernel, modules, platform=DEFAULT_PLAT
         zf.writestr("SRTOS/PLATFORM", ("%s\n%s\n%s\n%s\n" % (
             platform, soc["board"], soc["soc"], soc["cpu"])).encode("utf-8"))
         zf.writestr("SRTOS/DEFAULT", b"srtos".ljust(16, b"\x00"))
-        zf.writestr("SRTOS/VERSION", ("SurfaceRT_OS 4.0.3 (FastBoot PE32+ & BCD-Ready)\n"
+        zf.writestr("SRTOS/VERSION", ("SurfaceRT_OS 4.1.0 (Hardware Fix: USB3/eMMC/WiFi/Audio/Sleep)\n"
                                       "built %s\n" % time.strftime("%Y-%m-%d %H:%M:%S")).encode("utf-8"))
         if ssid:
             zf.writestr("SRTOS/WIFI.CFG", ("ssid=%s\npass=%s\n" % (ssid, pw)).encode("utf-8"))
@@ -584,7 +584,7 @@ def build_esp(build_dir, size, loader, kernel, modules, platform=DEFAULT_PLATFOR
                 ("%s\n%s\n%s\n%s\n" %
                  (platform, soc["board"], soc["soc"], soc["cpu"])).encode())
     fs.add_file("/SRTOS/DEFAULT", b"srtos".ljust(16, b"\x00"))
-    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 4.0.3 (FastBoot PE32+ & BCD-Ready)\n"
+    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 4.1.0 (Hardware Fix: USB3/eMMC/WiFi/Audio/Sleep)\n"
                                    "built %s\n" % time.strftime("%Y-%m-%d %H:%M:%S")
                                    ).encode())
 

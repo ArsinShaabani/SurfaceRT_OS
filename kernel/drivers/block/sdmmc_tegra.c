@@ -348,16 +348,22 @@ static int sdmmc_identify(struct sdmmc_host *h, int is_sd)
     {
         /* SDHCI R2 shifts the 128-bit CSD right by 8 bits (CRC7 + end bit stripped),
          * so CSD[s..e] lives at bits [(s - 8)..(e - 8)] in resp[0..3]. */
-        u32 c_size = extract_bits(resp, 40, 61);
-        u32 c_size_mult = extract_bits(resp, 31, 33);
         u32 read_bl_len = extract_bits(resp, 72, 75);
-        if (is_sd && (extract_bits(resp, 110, 111) == 1u || c_size >= 0x0FFFu)) {
+        if (is_sd && extract_bits(resp, 118, 119) == 1u) {
+            /* SD CSD v2.0 (SDHC/SDXC): C_SIZE is CSD[69:48] -> resp[61:40] */
             u32 c_size_v2 = extract_bits(resp, 40, 61);
             h->capacity_blocks = (c_size_v2 + 1u) * 1024u;
         } else {
-            u64 blocks = (u64)(c_size + 1u) << (c_size_mult + 2u);
-            u64 bytes = blocks << read_bl_len;
-            h->capacity_blocks = (u32)(bytes / 512u);
+            /* SD CSD v1.0 & eMMC CSD: C_SIZE is CSD[73:62] -> resp[65:54],
+             * C_SIZE_MULT is CSD[49:47] -> resp[41:39]. */
+            u32 c_size = extract_bits(resp, 54, 65);
+            u32 c_size_mult = extract_bits(resp, 39, 41);
+            if (read_bl_len > 11u) read_bl_len = 9u;
+            {
+                u64 blocks = (u64)(c_size + 1u) << (c_size_mult + 2u);
+                u64 bytes = blocks << read_bl_len;
+                h->capacity_blocks = (u32)(bytes / 512u);
+            }
         }
     }
 
@@ -367,14 +373,20 @@ static int sdmmc_identify(struct sdmmc_host *h, int is_sd)
     mmc_send_cmd(h, 16, 512, CMD_RESP_48, 0);
     if (!is_sd) {
         static u8 ext_csd[512] __aligned(4);
-        memset(ext_csd, 0, sizeof(ext_csd));
-        if (mmc_pio_cmd(h, 8u, 0u, 1u, ext_csd, 0) == 0) {
-            u32 sec_count = (u32)ext_csd[212] | ((u32)ext_csd[213] << 8) |
-                            ((u32)ext_csd[214] << 16) | ((u32)ext_csd[215] << 24);
-            if (sec_count > 0u) {
-                h->capacity_blocks = sec_count;
-                h->high_capacity = 1;
+        int tries_ext;
+        for (tries_ext = 0; tries_ext < 3; tries_ext++) {
+            memset(ext_csd, 0, sizeof(ext_csd));
+            if (mmc_pio_cmd(h, 8u, 0u, 1u, ext_csd, 0) == 0) {
+                u32 sec_count = (u32)ext_csd[212] | ((u32)ext_csd[213] << 8) |
+                                ((u32)ext_csd[214] << 16) | ((u32)ext_csd[215] << 24);
+                if (sec_count > 0u) {
+                    h->capacity_blocks = sec_count;
+                    h->high_capacity = 1;
+                    break;
+                }
             }
+            mmc_wr8(h, SDHCI_SOFTWARE_RESET, 0x06u);
+            mdelay(2);
         }
     }
     if (is_sd) {
@@ -382,18 +394,29 @@ static int sdmmc_identify(struct sdmmc_host *h, int is_sd)
             mmc_set_bus_width(h, 4);
         }
     } else {
-        /* Switch eMMC bus width via CMD6 (BUS_WIDTH[183]=2 -> 8-bit) before
-         * widening host controller; stay on 1-bit if CMD6 fails. */
-        if (mmc_send_cmd(h, 6, 0x03B70200u,
-                         CMD_RESP_48_BUSY | CMD_CRC_CHECK | CMD_IDX_CHECK, 0) == 0) {
-            mmc_set_bus_width(h, 8);
-        } else if (mmc_send_cmd(h, 6, 0x03B70100u,
-                                CMD_RESP_48_BUSY | CMD_CRC_CHECK | CMD_IDX_CHECK,
-                                0) == 0) {
-            mmc_set_bus_width(h, 4);
-        } else {
-            mmc_set_bus_width(h, 1);
+        /* Switch eMMC bus width via CMD6 and verify with an actual LBA 0 read;
+         * automatically fall back 8-bit -> 4-bit -> 1-bit if PIO read fails. */
+        static u8 probe_sec[512] __aligned(4);
+        int widths[3] = { 8, 4, 1 };
+        u32 args[3]   = { 0x03B70200u, 0x03B70100u, 0x03B70000u };
+        int wi, ok_width = 1;
+        for (wi = 0; wi < 3; wi++) {
+            if (mmc_send_cmd(h, 6, args[wi],
+                             CMD_RESP_48_BUSY | CMD_CRC_CHECK | CMD_IDX_CHECK, 0) == 0) {
+                mmc_set_bus_width(h, widths[wi]);
+                mdelay(1);
+                if (mmc_pio_cmd(h, 17u, 0u, 1u, probe_sec, 0) == 0) {
+                    ok_width = widths[wi];
+                    break;
+                }
+                mmc_wr8(h, SDHCI_SOFTWARE_RESET, 0x06u);
+                mdelay(1);
+            }
         }
+        mmc_set_bus_width(h, ok_width);
+        pr_info("sdmmc%d: eMMC verified %d-bit bus (%u MiB)\n",
+                h->index, ok_width,
+                (u32)(((u64)h->capacity_blocks * 512ull) >> 20));
     }
     mmc_set_clock(h, 25000000);
     return 0;
@@ -403,15 +426,20 @@ static int sdmmc_bd_read(struct block_device *bd, u64 lba, u32 count, void *buf)
 {
     struct sdmmc_host *h = (struct sdmmc_host *)bd->priv;
     u8 *p = (u8 *)buf;
+    /* Use rock-solid single-block CMD17 reads on Tegra 4 SDHCI to avoid
+     * CMD18/CMD12 multi-block PIO timeout/CRC errors on eMMC & microSD. */
     while (count) {
-        u32 n = count > MAX_BLOCKS_PER_XFER ? MAX_BLOCKS_PER_XFER : count;
         u32 addr = h->high_capacity ? (u32)lba : (u32)(lba * 512u);
-        if (mmc_pio_transfer(h, addr, n, p, 0) != 0) {
-            return -1;
+        if (mmc_pio_transfer(h, addr, 1u, p, 0) != 0) {
+            mmc_wr8(h, SDHCI_SOFTWARE_RESET, 0x06u);
+            mdelay(1);
+            if (mmc_pio_transfer(h, addr, 1u, p, 0) != 0) {
+                return -1;
+            }
         }
-        lba += n;
-        count -= n;
-        p += n * 512u;
+        lba += 1u;
+        count -= 1u;
+        p += 512u;
     }
     return 0;
 }
@@ -634,9 +662,11 @@ int sdio_cmd53_fn(int host_index, u8 fn, int write, int incr_addr, u32 addr,
             if (mmc_rd16(h, SDHCI_NORMAL_INT_STATUS) & BIT(15)) {
                 mmc_wr16(h, SDHCI_ERROR_INT_STATUS, 0xFFFFu);
                 mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, 0xFFFFu);
+                mmc_wr8(h, SDHCI_SOFTWARE_RESET, 0x06u);
                 return -1;
             }
             if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
+                mmc_wr8(h, SDHCI_SOFTWARE_RESET, 0x06u);
                 return -1;
             }
         }
@@ -651,9 +681,11 @@ int sdio_cmd53_fn(int host_index, u8 fn, int write, int incr_addr, u32 addr,
             if (mmc_rd16(h, SDHCI_NORMAL_INT_STATUS) & BIT(15)) {
                 mmc_wr16(h, SDHCI_ERROR_INT_STATUS, 0xFFFFu);
                 mmc_wr16(h, SDHCI_NORMAL_INT_STATUS, 0xFFFFu);
+                mmc_wr8(h, SDHCI_SOFTWARE_RESET, 0x06u);
                 return -1;
             }
             if ((u32)clock_uptime_ms() - start > SDMMC_TIMEOUT_MS) {
+                mmc_wr8(h, SDHCI_SOFTWARE_RESET, 0x06u);
                 return -1;
             }
         }

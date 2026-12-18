@@ -105,6 +105,33 @@ static inline int tegra_dev_accessible(int id)
     return tegra_clk_is_enabled(id) && !tegra_dev_in_reset(id);
 }
 
+static inline void tegra_clk_enable_unreset(int id)
+{
+    u32 clk_off, rst_off, bit;
+    volatile int spin;
+    if (id < 0 || id >= 160) {
+        return;
+    }
+    bit = BIT(id & 31);
+    if (id < 32) {
+        clk_off = CAR_CLK_OUT_ENB_L; rst_off = CAR_RST_DEVICES_L;
+    } else if (id < 64) {
+        clk_off = CAR_CLK_OUT_ENB_H; rst_off = CAR_RST_DEVICES_H;
+    } else if (id < 96) {
+        clk_off = CAR_CLK_OUT_ENB_U; rst_off = CAR_RST_DEVICES_U;
+    } else if (id < 128) {
+        clk_off = CAR_CLK_OUT_ENB_V; rst_off = CAR_RST_DEVICES_V;
+    } else {
+        clk_off = CAR_CLK_OUT_ENB_W; rst_off = CAR_RST_DEVICES_W;
+    }
+    writel(readl(TEGRA_CAR_BASE + clk_off) | bit, TEGRA_CAR_BASE + clk_off);
+    for (spin = 0; spin < 200; spin++) { __asm__ volatile(""); }
+    if (readl(TEGRA_CAR_BASE + rst_off) & bit) {
+        writel(readl(TEGRA_CAR_BASE + rst_off) & ~bit, TEGRA_CAR_BASE + rst_off);
+        for (spin = 0; spin < 400; spin++) { __asm__ volatile(""); }
+    }
+}
+
 /* ---------------------------------------------------------------- GPIO --- */
 #define TEGRA_GPIO_BASE      0x6000D000u
 #define TEGRA_GPIO_BANKS     8

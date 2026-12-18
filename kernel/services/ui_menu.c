@@ -146,6 +146,9 @@ static void wifi_draw(void)
 
     fb_draw_box(32, y, 220, 44, 0x003498DB, 0x00102840);
     fb_draw_text(50, y + 14, "SCAN WI-FI APs", 0x00FFFFFF, 0, 2);
+
+    fb_draw_box(270, y, 220, 44, 0x0010B981, 0x000C281E);
+    fb_draw_text(294, y + 14, "RELOAD FW", 0x00FFFFFF, 0, 2);
     y += 60;
 
     n = wlan_bss_count();
@@ -171,7 +174,12 @@ static void wifi_touch(u16 x, u16 y, int pressed, u8 gesture)
     if (!pressed && ui_hit_rect(x, y, 32, 190, 220, 48)) {
         if (wlan_is_ready()) {
             (void)wlan_scan(0, 0);
+        } else {
+            (void)wlan_reload();
         }
+        app_request_redraw();
+    } else if (!pressed && ui_hit_rect(x, y, 270, 190, 220, 48)) {
+        (void)wlan_reload();
         app_request_redraw();
     }
 }
@@ -603,7 +611,7 @@ static void draw_home_launcher(void)
     fb_fill_gradient_v(0, 0, w, 68, th->bar_top, th->bar_bot);
     fb_fill_rect(0, 68, w, 3, th->accent);
 
-    fb_draw_text(28, 12, "SurfaceRT_OS v4.0 Ultimate", 0x00FFFFFF, 0, 3);
+    fb_draw_text(28, 12, "SurfaceRT_OS v4.1 Ultimate", 0x00FFFFFF, 0, 3);
     snprintf(bar, sizeof(bar), "%s | %s (%d/4 Cores) | %d Apps | IP %s",
              SRTOS_BOARD_NAME, SRTOS_SOC_NAME, tegra_smp_online_count(), cnt, ip);
     fb_draw_text(28, 44, bar, 0x00A8C8E4, 0, 1);
@@ -681,10 +689,58 @@ static void draw_home_launcher(void)
         fb_draw_text(958, dy + 24, "CONSOLE", 0x00FFFFFF, 0, 1);
 
         if (w > 860) {
+            fb_draw_round_card(w - 304, dy + 12, 136, 38, 10, 0x006366F1, 0x00181C38, 0x00101226);
+            fb_draw_text(w - 270, dy + 24, "SLEEP", 0x00FFFFFF, 0, 1);
+
             fb_draw_round_card(w - 156, dy + 12, 136, 38, 10, 0x00E74C3C, 0x00341414, 0x00200C0C);
-            fb_draw_text(w - 122, dy + 24, "REBOOT", 0x00FFFFFF, 0, 1);
+            fb_draw_text(w - 118, dy + 24, "POWER", 0x00FFFFFF, 0, 1);
         }
     }
+}
+
+static int g_power_menu;
+static int g_sleeping;
+
+static void draw_power_overlay(void)
+{
+    u32 w = fb_width(), h = fb_height();
+    u32 mw = 520, mh = 360;
+    u32 mx = (w > mw) ? (w - mw) / 2u : 20u;
+    u32 my = (h > mh) ? (h - mh) / 2u : 40u;
+
+    fb_draw_round_card(mx, my, mw, mh, 18, 0x0038BDF8, 0x000F1B2E, 0x0009111E);
+    fb_draw_text(mx + 28, my + 24, "POWER & STANDBY MENU", 0x00FFFFFF, 0, 2);
+    fb_draw_text(mx + 28, my + 52, "Power button short press = Sleep | Tap any option", 0x0094A3B8, 0, 1);
+
+    fb_draw_round_card(mx + 28, my + 84, mw - 56, 56, 12, 0x006366F1, 0x001E2450, 0x00141838);
+    fb_draw_text(mx + 50, my + 104, "SLEEP / SCREEN OFF  (Tap or Power to Wake)", 0x00E0E7FF, 0, 1);
+
+    fb_draw_round_card(mx + 28, my + 152, mw - 56, 56, 12, 0x00F59E0B, 0x003B2808, 0x00261A04);
+    fb_draw_text(mx + 50, my + 172, "REBOOT TABLET       (Hardware Restart)", 0x00FEF3C7, 0, 1);
+
+    fb_draw_round_card(mx + 28, my + 220, mw - 56, 56, 12, 0x00EF4444, 0x003F1212, 0x00280A0A);
+    fb_draw_text(mx + 50, my + 240, "POWER OFF           (Shut Down Completely)", 0x00FEE2E2, 0, 1);
+
+    fb_draw_round_card(mx + 28, my + 288, mw - 56, 48, 12, 0x0064748B, 0x001E293B, 0x00131A26);
+    fb_draw_text(mx + 190, my + 306, "CANCEL / RESUME", 0x00E2E8F0, 0, 1);
+}
+
+static void enter_sleep_mode(void)
+{
+    g_power_menu = 0;
+    g_sleeping = 1;
+    fb_cursor_update(0, 0, 0);
+    fb_set_screen_power(0);
+    pr_info("power: entered standby (screen off)\n");
+}
+
+static void wake_from_sleep(void)
+{
+    if (!g_sleeping) return;
+    g_sleeping = 0;
+    fb_set_screen_power(1);
+    app_request_redraw();
+    pr_info("power: woke from standby\n");
 }
 
 static void draw_current_screen(void)
@@ -693,7 +749,7 @@ static void draw_current_screen(void)
     u16 mx = 0, my = 0;
     u8 mb = 0;
     int mact = 0;
-    if (!g_menu_open) {
+    if (!g_menu_open || g_sleeping) {
         return;
     }
     fb_console_set_enabled(0);
@@ -701,6 +757,9 @@ static void draw_current_screen(void)
         act->on_draw();
     } else {
         draw_home_launcher();
+    }
+    if (g_power_menu) {
+        draw_power_overlay();
     }
     fb_present();
     input_get_mouse_state(&mx, &my, &mb, &mact);
@@ -711,7 +770,9 @@ static void draw_current_screen(void)
 
 void ui_menu_thread(void *arg)
 {
-    int prev_up = 0, prev_dn = 0, prev_win = 0;
+    int prev_up = 0, prev_dn = 0, prev_win = 0, prev_pwr = 0;
+    u32 pwr_down_ms = 0;
+    int pwr_long_handled = 0;
     int prev_mouse_down = 0;
     struct input_event ev;
     (void)arg;
@@ -747,11 +808,15 @@ void ui_menu_thread(void *arg)
     prev_dn = (gpio_get_value(PLATFORM_GPIO_BTN_VOLDN) == 0);
     prev_win = (gpio_get_value(PLATFORM_GPIO_BTN_WIN) == 1);
 #endif
+#ifdef PLATFORM_GPIO_BTN_POWER
+    gpio_direction_input(PLATFORM_GPIO_BTN_POWER);
+    prev_pwr = (gpio_get_value(PLATFORM_GPIO_BTN_POWER) == 0);
+#endif
 
     app_request_redraw();
 
     for (;;) {
-        int up = 0, dn = 0, win = 0;
+        int up = 0, dn = 0, win = 0, pwr = 0;
         u32 now = (u32)clock_uptime_ms();
         const struct srt_app *act = app_active();
 
@@ -760,12 +825,62 @@ void ui_menu_thread(void *arg)
         dn = (gpio_get_value(PLATFORM_GPIO_BTN_VOLDN) == 0);
         win = (gpio_get_value(PLATFORM_GPIO_BTN_WIN) == 1);
 #endif
+#ifdef PLATFORM_GPIO_BTN_POWER
+        pwr = (gpio_get_value(PLATFORM_GPIO_BTN_POWER) == 0);
+#endif
+
+        /* Physical Power Button: short press toggles Sleep/Screen-Off, long press opens Power Menu */
+        if (pwr && !prev_pwr) {
+            pwr_down_ms = now;
+            pwr_long_handled = 0;
+        } else if (pwr && prev_pwr && !pwr_long_handled && (now - pwr_down_ms) >= 1200u) {
+            pwr_long_handled = 1;
+            if (g_sleeping) {
+                wake_from_sleep();
+            }
+            g_menu_open = 1;
+            g_power_menu = 1;
+            app_request_redraw();
+        } else if (!pwr && prev_pwr && !pwr_long_handled) {
+            if (g_sleeping) {
+                wake_from_sleep();
+            } else if (g_power_menu) {
+                g_power_menu = 0;
+                app_request_redraw();
+            } else {
+                enter_sleep_mode();
+            }
+        }
+        prev_pwr = pwr;
+
+        /* Standby low-power wait loop (wakes instantly on touch, key, or button) */
+        if (g_sleeping) {
+            int wake = (up && !prev_up) || (dn && !prev_dn) || (win && !prev_win);
+            while (input_poll(&ev)) {
+                if ((ev.type == INPUT_TOUCH && ev.pressed) ||
+                    (ev.type == INPUT_KEY && ev.pressed)) {
+                    wake = 1;
+                }
+            }
+            prev_up = up; prev_dn = dn; prev_win = win;
+            if (wake) {
+                wake_from_sleep();
+            } else {
+                msleep(60);
+            }
+            continue;
+        }
 
         /* Hardware buttons */
         if ((up && !prev_up) || (dn && !prev_dn) || (win && !prev_win)) {
             u8 btn = (win && !prev_win) ? HW_BTN_WINDOWS
                      : (up && !prev_up) ? HW_BTN_VOL_UP : HW_BTN_VOL_DOWN;
-            if (!g_menu_open) {
+            if (g_power_menu) {
+                if (btn == HW_BTN_WINDOWS) {
+                    g_power_menu = 0;
+                    app_request_redraw();
+                }
+            } else if (!g_menu_open) {
                 g_menu_open = 1;
                 app_return_home();
             } else if (act) {
@@ -806,6 +921,25 @@ void ui_menu_thread(void *arg)
                 if (is_mouse) {
                     prev_mouse_down = pressed;
                     fb_cursor_update(ev.x, ev.y, 1);
+                }
+                if (g_power_menu) {
+                    if (is_click_release) {
+                        u32 w = fb_width(), h = fb_height();
+                        u32 mw = 520, mh = 360;
+                        u32 mx = (w > mw) ? (w - mw) / 2u : 20u;
+                        u32 my = (h > mh) ? (h - mh) / 2u : 40u;
+                        if (ui_hit_rect(ev.x, ev.y, mx + 28, my + 84, mw - 56, 56)) {
+                            enter_sleep_mode();
+                        } else if (ui_hit_rect(ev.x, ev.y, mx + 28, my + 152, mw - 56, 56)) {
+                            reboot_now();
+                        } else if (ui_hit_rect(ev.x, ev.y, mx + 28, my + 220, mw - 56, 56)) {
+                            poweroff_now();
+                        } else {
+                            g_power_menu = 0;
+                            app_request_redraw();
+                        }
+                    }
+                    continue;
                 }
                 if (!g_menu_open) {
                     if (is_click_release) {
@@ -850,8 +984,11 @@ void ui_menu_thread(void *arg)
                             fb_console_set_enabled(1);
                             fb_console_clear();
                             printk("SurfaceRT_OS shell console active. Type 'menu' to return.\n");
+                        } else if (w > 860 && ui_hit_rect(ev.x, ev.y, w - 304, dy + 12, 136, 38)) {
+                            enter_sleep_mode();
                         } else if (w > 860 && ui_hit_rect(ev.x, ev.y, w - 156, dy + 12, 136, 38)) {
-                            reboot_now();
+                            g_power_menu = 1;
+                            app_request_redraw();
                         }
                     } else {
                         int i, cnt = app_count();
@@ -869,7 +1006,10 @@ void ui_menu_thread(void *arg)
                 }
             } else if (ev.type == INPUT_KEY && g_menu_open) {
                 act = app_active();
-                if (act && ev.code == 0x29u && ev.pressed) { /* ESC returns home */
+                if (g_power_menu && ev.code == 0x29u && ev.pressed) {
+                    g_power_menu = 0;
+                    app_request_redraw();
+                } else if (act && ev.code == 0x29u && ev.pressed) { /* ESC returns home */
                     app_return_home();
                 } else if (act && act->on_key) {
                     act->on_key(ev.code, ev.mods,
@@ -901,7 +1041,7 @@ void ui_menu_thread(void *arg)
 
         /* Active app periodic tick (animations, Retro 60fps, Desk Clock) */
         act = app_active();
-        if (g_menu_open && act && act->on_tick) {
+        if (g_menu_open && !g_power_menu && !g_sleeping && act && act->on_tick) {
             act->on_tick(now);
             fb_present();
         }
