@@ -16,7 +16,7 @@
 #include <srtos/bootinfo.h>
 #include <srtos/string.h>
 
-#define LOADER_VERSION "srtos-loader 1.6 (FastBoot)"
+#define LOADER_VERSION "srtos-loader 1.7 (FastBoot PE32+)"
 #define DEFAULT_KERNEL_BASE 0x82000000ull
 
 static efi_system_table *g_st;
@@ -28,28 +28,38 @@ static struct srt_framebuffer g_fb;
 
 static void flush_range_for_kernel(uintptr_t start, uintptr_t len);
 
-/* Draw an instant visual boot-stage progress bar at top-left of the Surface
- * logo screen (stages 1..6) using direct GOP writes (zero slow con_out). */
+static void flush_fb_line(uintptr_t start, uintptr_t len)
+{
+    uintptr_t p = start & ~(uintptr_t)31u;
+    uintptr_t end = start + len;
+    for (; p < end; p += 32u) {
+        __asm__ __volatile__("mcr p15, 0, %0, c7, c10, 1" : : "r"(p)); /* DCCMVAC */
+    }
+    __asm__ __volatile__("dsb");
+}
+
+/* Draw a large, instant visual boot-stage progress bar at top-left of the
+ * Surface logo screen (stages 1..6) using direct GOP writes (zero slow con_out). */
 static void boot_progress_bar(unsigned stage, uint32_t rgb_col)
 {
     uint32_t stride, x0, y0, r, c, px;
     volatile uint32_t *fb_base;
-    if (!g_fb.phys || g_fb.width < 320u || g_fb.height < 32u || stage == 0 || stage > 6u) {
+    if (!g_fb.phys || g_fb.width < 480u || g_fb.height < 48u || stage == 0 || stage > 6u) {
         return;
     }
     stride = g_fb.stride ? g_fb.stride : g_fb.width;
-    x0 = 16u + (stage - 1u) * 44u;
-    y0 = 12u;
+    x0 = 20u + (stage - 1u) * 72u;
+    y0 = 16u;
     px = (g_fb.format == SRT_FB_RGBX)
          ? (((rgb_col & 0xFFu) << 16) | (rgb_col & 0xFF00u) | ((rgb_col >> 16) & 0xFFu))
          : rgb_col;
     fb_base = (volatile uint32_t *)(uintptr_t)g_fb.phys;
-    for (r = 0; r < 14u; r++) {
+    for (r = 0; r < 22u; r++) {
         volatile uint32_t *row = fb_base + (size_t)(y0 + r) * stride + x0;
-        for (c = 0; c < 36u; c++) {
+        for (c = 0; c < 60u; c++) {
             row[c] = px;
         }
-        flush_range_for_kernel((uintptr_t)row, 36u * sizeof(uint32_t));
+        flush_fb_line((uintptr_t)row, 60u * sizeof(uint32_t));
     }
 }
 
@@ -791,7 +801,7 @@ static void load_and_jump(void)
         cfg_parse(&cfg, (const char *)cfg_data);
         g_bs->free_pool(cfg_data);
     }
-    boot_progress_bar(2, 0x0006B6D4u); /* Stage 2 (Cyan): FS + BOOT.CFG ready */
+    boot_progress_bar(3, 0x00FACC15u); /* Stage 3 (Yellow): FS + BOOT.CFG ready */
 
     default_win = want_windows();
     choice = interactive_menu(&cfg, default_win);
@@ -821,7 +831,6 @@ static void load_and_jump(void)
         log_printf("loader: cannot read \\SRTOS\\%s - nothing to boot\n", cfg.kernel);
         return;
     }
-    boot_progress_bar(3, 0x00FACC15u); /* Stage 3 (Yellow): KERNEL.ELF read */
 
     memset(&img, 0, sizeof(img));
     rc = elf_load_image(kernel_data, kernel_len, (uintptr_t)cfg.kernel_base,
@@ -831,7 +840,7 @@ static void load_and_jump(void)
         log_printf("loader: ELF load failed (%d)\n", rc);
         return;
     }
-    boot_progress_bar(4, 0x00F97316u); /* Stage 4 (Orange): ELF relocated */
+    boot_progress_bar(4, 0x00F97316u); /* Stage 4 (Orange): KERNEL.ELF read + relocated */
 
     if (EFI_ERROR(g_bs->allocate_pages(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA,
                                        EFI_SIZE_TO_PAGES(sizeof(*bi)), &bi_phys))) {
@@ -976,12 +985,15 @@ efi_status efi_main(efi_handle image_handle, efi_system_table *st)
     g_con_in = st->con_in;
     g_image_handle = image_handle;
 
-    g_bs->set_watchdog_timer(0, 0, 0, 0);
-
-    /* Grab GOP first so we can draw an instant 6-stage progress bar over the
-     * Surface logo (zero slow con_out calls on normal boot!). */
+    /* Grab GOP FIRST and draw Stage 1 BEFORE set_watchdog_timer so we can
+     * prove immediately whether BOOTARM.EFI entered cleanly! */
     gop_setup();
-    boot_progress_bar(1, 0x003B82F6u); /* Stage 1 (Blue): BOOTARM.EFI started! */
+    boot_progress_bar(1, 0x003B82F6u); /* Stage 1 (Blue): efi_main + GOP ready */
+
+    if (g_bs && g_bs->set_watchdog_timer) {
+        g_bs->set_watchdog_timer(0, 0, 0, 0);
+    }
+    boot_progress_bar(2, 0x0006B6D4u); /* Stage 2 (Cyan): Watchdog disabled */
 
     if (fs_mount() != 0) {
         return EFI_LOAD_ERROR;

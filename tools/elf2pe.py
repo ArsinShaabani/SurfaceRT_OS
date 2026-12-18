@@ -61,8 +61,12 @@ PE32_MAGIC = 0x10B
 IMAGE_FILE_EXECUTABLE_IMAGE = 0x0002
 IMAGE_FILE_LINE_NUMS_STRIPPED = 0x0004
 IMAGE_FILE_LOCAL_SYMS_STRIPPED = 0x0008
+IMAGE_FILE_LARGE_ADDRESS_AWARE = 0x0020
 IMAGE_FILE_32BIT_MACHINE = 0x0100
 IMAGE_FILE_DEBUG_STRIPPED = 0x0200
+
+DEFAULT_IMAGE_BASE = 0x10000000
+DOS_STUB_SIZE = 0x80  # Standard 128-byte DOS header + minimal stub (e_lfanew = 0x80)
 
 IMAGE_SUBSYSTEM_EFI_APPLICATION = 10
 IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER = 11
@@ -227,7 +231,73 @@ def pe_checksum(data):
     return (total + len(data)) & 0xFFFFFFFF
 
 
-def build_pe(elf, subsystem, section_align=0x1000, file_align=0x200):
+def _arm_mov32_get(w0, w1):
+    lo = (w0 & 0xFFF) | ((w0 >> 4) & 0xF000)
+    hi = (w1 & 0xFFF) | ((w1 >> 4) & 0xF000)
+    return ((hi << 16) | lo) & 0xFFFFFFFF
+
+
+def _arm_mov32_set(w0, w1, val):
+    lo = val & 0xFFFF
+    hi = (val >> 16) & 0xFFFF
+    w0 = (w0 & ~0x000F0FFF) | (lo & 0xFFF) | ((lo & 0xF000) << 4)
+    w1 = (w1 & ~0x000F0FFF) | (hi & 0xFFF) | ((hi & 0xF000) << 4)
+    return w0, w1
+
+
+def _thumb_mov32_get(h0, h1, h2, h3):
+    def dec(hw1, hw2):
+        i = (hw1 >> 10) & 1
+        imm4 = hw1 & 0xF
+        imm3 = (hw2 >> 12) & 0x7
+        imm8 = hw2 & 0xFF
+        return (imm4 << 12) | (i << 11) | (imm3 << 8) | imm8
+    return ((dec(h2, h3) << 16) | dec(h0, h1)) & 0xFFFFFFFF
+
+
+def _thumb_mov32_set(h0, h1, h2, h3, val):
+    def enc(hw1, hw2, imm16):
+        hw1 = (hw1 & ~0x040F) | (((imm16 >> 11) & 1) << 10) | ((imm16 >> 12) & 0xF)
+        hw2 = (hw2 & ~0x70FF) | (((imm16 >> 8) & 0x7) << 12) | (imm16 & 0xFF)
+        return hw1, hw2
+    nh0, nh1 = enc(h0, h1, val & 0xFFFF)
+    nh2, nh3 = enc(h2, h3, (val >> 16) & 0xFFFF)
+    return nh0, nh1, nh2, nh3
+
+
+def _rebase_sections(pe_sections, entries, delta):
+    """Add `delta` (new ImageBase) to every base-relocated target so UEFI's
+    `LoadedAddr - ImageBase` fixup produces the exact runtime address."""
+    if not delta or not entries:
+        return
+    for typ, rva in entries:
+        sec = None
+        for s in pe_sections:
+            if s["va"] <= rva < s["va"] + len(s["data"]):
+                sec = s
+                break
+        if sec is None:
+            continue
+        buf = bytearray(sec["data"])
+        off = rva - sec["va"]
+        if typ == IMAGE_REL_BASED_HIGHLOW and off + 4 <= len(buf):
+            val, = struct.unpack_from("<I", buf, off)
+            struct.pack_into("<I", buf, off, (val + delta) & 0xFFFFFFFF)
+        elif typ == IMAGE_REL_BASED_ARM_MOV32 and off + 8 <= len(buf):
+            w0, w1 = struct.unpack_from("<II", buf, off)
+            val = (_arm_mov32_get(w0, w1) + delta) & 0xFFFFFFFF
+            nw0, nw1 = _arm_mov32_set(w0, w1, val)
+            struct.pack_into("<II", buf, off, nw0, nw1)
+        elif typ == IMAGE_REL_BASED_THUMB_MOV32 and off + 8 <= len(buf):
+            h0, h1, h2, h3 = struct.unpack_from("<HHHH", buf, off)
+            val = (_thumb_mov32_get(h0, h1, h2, h3) + delta) & 0xFFFFFFFF
+            nh0, nh1, nh2, nh3 = _thumb_mov32_set(h0, h1, h2, h3, val)
+            struct.pack_into("<HHHH", buf, off, nh0, nh1, nh2, nh3)
+        sec["data"] = bytes(buf)
+
+
+def build_pe(elf, subsystem, section_align=0x1000, file_align=0x200,
+             image_base=DEFAULT_IMAGE_BASE):
     loads = sorted(elf.loads, key=lambda p: p["vaddr"])
     base = min(p["vaddr"] for p in loads)
     if base < section_align:
@@ -302,13 +372,14 @@ def build_pe(elf, subsystem, section_align=0x1000, file_align=0x200):
         pe_sections.append(dict(name=name, va=p["vaddr"], vsize=p["memsz"],
                                 data=raw, chars=chars))
     pe_sections.sort(key=lambda s: s["va"])
+    _rebase_sections(pe_sections, entries, image_base)
 
     if not reloc:
         # A PE image without a .reloc section is treated as RELOCS_STRIPPED by
         # most firmwares, which then refuse to load it anywhere but at
-        # ImageBase.  A lone ABSOLUTE padding entry is a no-op fixup that keeps
-        # the image loadable at any base (our code is fully PC relative).
-        reloc = bytearray(struct.pack("<III", 0, 12, 0))
+        # ImageBase.  Emit a valid 12-byte ABSOLUTE no-op block targeting the
+        # .text page (RVA 0x1000) rather than page 0 (PE header).
+        reloc = bytearray(struct.pack("<III", pe_sections[0]["va"], 12, 0))
 
     prev_end = 0
     for s in pe_sections:
@@ -329,23 +400,26 @@ def build_pe(elf, subsystem, section_align=0x1000, file_align=0x200):
 
     # ---- headers -----------------------------------------------------------
     opt_size = struct.calcsize(OPT_FMT) + DIR_ENTRIES * 8
-    headers_end = 0x40 + 4 + 20 + opt_size + 40 * len(pe_sections)
-    size_of_headers = align_up(headers_end, file_align)
+    headers_end = DOS_STUB_SIZE + 4 + 20 + opt_size + 40 * len(pe_sections)
+    # Match Microsoft Surface 2 ARM32 bootarm.efi header alignment (>= 0x400).
+    size_of_headers = max(0x400, align_up(headers_end, file_align))
     if size_of_headers > pe_sections[0]["va"]:
         raise ToolError("PE headers (0x%x bytes) do not fit below the first "
                         "section at 0x%x" % (size_of_headers, pe_sections[0]["va"]))
 
     size_of_image = align_up(prev_end, section_align)
-    entry_rva = elf.e_entry   # RVA == ELF vaddr because ImageBase is 0
+    entry_rva = elf.e_entry   # RVA == ELF vaddr (section RVAs match ELF vaddrs)
     if not 0 < entry_rva < size_of_image:
         raise ToolError("bad entry point 0x%x (size_of_image=0x%x)"
                         % (entry_rva, size_of_image))
 
-    code = sum(len(s["data"]) for s in pe_sections
+    # PE/COFF spec: SizeOfCode & SizeOfInitializedData are sums of FileAlignment-
+    # rounded raw section sizes (matching Microsoft's ARM32 bootarm.efi).
+    code = sum(align_up(len(s["data"]), file_align) for s in pe_sections
                if s["chars"] & IMAGE_SCN_MEM_EXECUTE)
-    init = sum(len(s["data"]) for s in pe_sections
+    init = sum(align_up(len(s["data"]), file_align) for s in pe_sections
                if s["chars"] & IMAGE_SCN_CNT_INITIALIZED_DATA)
-    uninit = sum(s["vsize"] for s in pe_sections
+    uninit = sum(align_up(s["vsize"], file_align) for s in pe_sections
                  if s["chars"] & IMAGE_SCN_CNT_UNINITIALIZED_DATA)
     base_of_code = pe_sections[0]["va"]
     data_vas = [s["va"] for s in pe_sections
@@ -353,27 +427,39 @@ def build_pe(elf, subsystem, section_align=0x1000, file_align=0x200):
     base_of_data = min(data_vas) if data_vas else base_of_code
 
     out = bytearray()
-    dos = bytearray(0x40)
+    dos = bytearray(DOS_STUB_SIZE)
     dos[0:2] = b"MZ"
-    struct.pack_into("<I", dos, 0x3C, 0x40)
+    struct.pack_into("<H", dos, 0x02, 0x0090)   # e_cblp
+    struct.pack_into("<H", dos, 0x04, 0x0003)   # e_cp
+    struct.pack_into("<H", dos, 0x08, 0x0004)   # e_cparhdr (64B)
+    struct.pack_into("<H", dos, 0x0C, 0xFFFF)   # e_maxalloc
+    struct.pack_into("<H", dos, 0x10, 0x00B8)   # e_sp
+    struct.pack_into("<H", dos, 0x18, 0x0040)   # e_lfarlc
+    struct.pack_into("<I", dos, 0x3C, DOS_STUB_SIZE)
+    # Minimal standard DOS stub ("This program cannot be run in DOS mode.")
+    dos_stub = (
+        b"\x0e\x1f\xba\x0e\x00\xb4\x09\xcd\x21\xb8\x01\x4c\xcd\x21"
+        b"This program requires UEFI ARM.\r\n$"
+    )
+    dos[0x40:0x40 + len(dos_stub)] = dos_stub
     out += dos + b"PE\0\0"
-    characteristics = (IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_32BIT_MACHINE |
-                       IMAGE_FILE_LINE_NUMS_STRIPPED |
-                       IMAGE_FILE_LOCAL_SYMS_STRIPPED | IMAGE_FILE_DEBUG_STRIPPED)
+    characteristics = (IMAGE_FILE_EXECUTABLE_IMAGE |
+                       IMAGE_FILE_LARGE_ADDRESS_AWARE |
+                       IMAGE_FILE_32BIT_MACHINE)
     out += struct.pack("<HHIIIHH", IMAGE_FILE_MACHINE_ARMTHUMB_MIXED,
                        len(pe_sections),
                        0, 0, 0, opt_size, characteristics)
-    out += struct.pack(OPT_FMT, PE32_MAGIC, 2, 0,
+    out += struct.pack(OPT_FMT, PE32_MAGIC, 11, 0,
                        code & 0xFFFFFFFF, init & 0xFFFFFFFF, uninit & 0xFFFFFFFF,
                        entry_rva, base_of_code, base_of_data,
-                       0,                                # ImageBase (reloc'd)
+                       image_base & 0xFFFFFFFF,          # ImageBase (0x10000000)
                        section_align, file_align,
                        0, 0, 0, 0, 1, 0,                 # OS=0.0, img=0.0, subsys=1.0
                        0,                                # Win32VersionValue
                        size_of_image, size_of_headers, 0,  # sizes, checksum
                        subsystem, 0,                     # subsystem, dll chars
-                       0x00010000, 0x00010000,           # stack reserve/commit
-                       0x00010000, 0x00010000,           # heap reserve/commit
+                       0x00100000, 0x00001000,           # stack reserve/commit (1MiB/4KiB)
+                       0x00100000, 0x00001000,           # heap reserve/commit  (1MiB/4KiB)
                        0, DIR_ENTRIES)
     dirs = bytearray(DIR_ENTRIES * 8)
     struct.pack_into("<II", dirs, DIR_BASERELOC * 8, reloc_rva, reloc_size)
@@ -444,8 +530,12 @@ def verify_pe(data, expect_subsystem):
                     % info["machine"])
     if info["subsystem"] != expect_subsystem:
         errs.append("subsystem %d != %d" % (info["subsystem"], expect_subsystem))
-    if info["image_base"] != 0:
-        errs.append("image base 0x%x != 0" % info["image_base"])
+    if info["image_base"] % 0x10000:
+        errs.append("image base 0x%x is not 64 KiB aligned" % info["image_base"])
+    if info["size_code"] % info["file_align"]:
+        errs.append("SizeOfCode 0x%x is not FileAlignment aligned" % info["size_code"])
+    if info["size_init"] % info["file_align"]:
+        errs.append("SizeOfInitializedData 0x%x is not FileAlignment aligned" % info["size_init"])
     if info["sect_align"] < info["file_align"]:
         errs.append("SectionAlignment < FileAlignment")
     if info["size_headers"] % info["file_align"]:

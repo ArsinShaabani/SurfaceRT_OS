@@ -533,13 +533,15 @@ def build_usb_files_zip(zip_path, loader, kernel, modules, platform=DEFAULT_PLAT
 
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("EFI/BOOT/BOOTARM.EFI", loader)
+        zf.writestr("EFI/SRTOS/BOOTARM.EFI", loader)
         zf.writestr("EFI/Microsoft/Boot/bootmgfw.efi", loader)
+        zf.writestr("bootmgr.efi", loader)
         zf.writestr("SRTOS/KERNEL.ELF", kernel)
         zf.writestr("SRTOS/BOOT.CFG", boot_cfg(platform).encode("utf-8"))
         zf.writestr("SRTOS/PLATFORM", ("%s\n%s\n%s\n%s\n" % (
             platform, soc["board"], soc["soc"], soc["cpu"])).encode("utf-8"))
         zf.writestr("SRTOS/DEFAULT", b"srtos".ljust(16, b"\x00"))
-        zf.writestr("SRTOS/VERSION", ("SurfaceRT_OS 4.0.2 (FastBoot Extracted USB)\n"
+        zf.writestr("SRTOS/VERSION", ("SurfaceRT_OS 4.0.3 (FastBoot PE32+ & BCD-Ready)\n"
                                       "built %s\n" % time.strftime("%Y-%m-%d %H:%M:%S")).encode("utf-8"))
         if ssid:
             zf.writestr("SRTOS/WIFI.CFG", ("ssid=%s\npass=%s\n" % (ssid, pw)).encode("utf-8"))
@@ -557,6 +559,9 @@ def build_usb_files_zip(zip_path, loader, kernel, modules, platform=DEFAULT_PLAT
                 p = fw_dir / fname
                 if p.is_file() and p.stat().st_size >= 1024:
                     zf.writestr("FIRMWARE/%s" % fname.upper(), p.read_bytes())
+        bcd_helper = ROOT / "tools" / "usb" / "make-bcd-fastboot.ps1"
+        if bcd_helper.is_file():
+            zf.writestr("make-bcd-fastboot.ps1", bcd_helper.read_bytes())
     return zip_path
 
 
@@ -566,8 +571,11 @@ def build_esp(build_dir, size, loader, kernel, modules, platform=DEFAULT_PLATFOR
                             label="SRTOSESP")
     fs.mkdir("/EFI/BOOT")
     fs.add_file("/EFI/BOOT/BOOTARM.EFI", loader)
+    fs.mkdir("/EFI/SRTOS")
+    fs.add_file("/EFI/SRTOS/BOOTARM.EFI", loader)
     fs.mkdir("/EFI/MICROSOFT/BOOT")
     fs.add_file("/EFI/MICROSOFT/BOOT/BOOTMGFW.EFI", loader)
+    fs.add_file("/BOOTMGR.EFI", loader)
     fs.mkdir("/SRTOS")
     fs.add_file("/SRTOS/KERNEL.ELF", kernel)
     fs.add_file("/SRTOS/BOOT.CFG", boot_cfg(platform).encode())
@@ -576,7 +584,7 @@ def build_esp(build_dir, size, loader, kernel, modules, platform=DEFAULT_PLATFOR
                 ("%s\n%s\n%s\n%s\n" %
                  (platform, soc["board"], soc["soc"], soc["cpu"])).encode())
     fs.add_file("/SRTOS/DEFAULT", b"srtos".ljust(16, b"\x00"))
-    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 4.0.2 (FastBoot Extracted USB)\n"
+    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 4.0.3 (FastBoot PE32+ & BCD-Ready)\n"
                                    "built %s\n" % time.strftime("%Y-%m-%d %H:%M:%S")
                                    ).encode())
 
@@ -655,8 +663,8 @@ def emit_usb_package(out_dir, platform, image_path):
     shutil.copy2(image_path, pkg / "srtos-usb.img")
     for name in ("flash-windows.ps1", "flash-linux.sh", "device-check.ps1",
                  "install-esp.ps1", "install-dualboot.cmd",
-                 "restore-windows-boot.cmd", "verify_stick.py",
-                 "srtos_usb_creator.py"):
+                 "restore-windows-boot.cmd", "make-bcd-fastboot.ps1",
+                 "verify_stick.py", "srtos_usb_creator.py"):
         shutil.copy2(ROOT / "tools" / "usb" / name, pkg / name)
     if (ROOT / "tools" / "fetch_wifi_firmware.py").exists():
         shutil.copy2(ROOT / "tools" / "fetch_wifi_firmware.py",
