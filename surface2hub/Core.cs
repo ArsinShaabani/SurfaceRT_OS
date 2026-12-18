@@ -1,0 +1,517 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace Surface2Hub
+{
+    public static class Theme
+    {
+        public static readonly Color Bg = Color.FromArgb(14, 17, 24);
+        public static readonly Color Panel = Color.FromArgb(22, 27, 38);
+        public static readonly Color Card = Color.FromArgb(30, 37, 52);
+        public static readonly Color CardHover = Color.FromArgb(40, 50, 70);
+        public static readonly Color Border = Color.FromArgb(52, 64, 88);
+        public static readonly Color Accent = Color.FromArgb(56, 189, 248);
+        public static readonly Color Accent2 = Color.FromArgb(139, 92, 246);
+        public static readonly Color Green = Color.FromArgb(34, 197, 94);
+        public static readonly Color Amber = Color.FromArgb(245, 158, 11);
+        public static readonly Color Red = Color.FromArgb(239, 68, 68);
+        public static readonly Color Pink = Color.FromArgb(236, 72, 153);
+        public static readonly Color Text = Color.FromArgb(241, 245, 249);
+        public static readonly Color Muted = Color.FromArgb(148, 163, 184);
+
+        public static Font TitleFont = new Font("Segoe UI", 16f, FontStyle.Bold);
+        public static Font SubFont = new Font("Segoe UI", 11f, FontStyle.Bold);
+        public static Font BodyFont = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+        public static Font MonoFont = new Font("Consolas", 9.5f, FontStyle.Regular);
+        public static Font BigFont = new Font("Segoe UI", 28f, FontStyle.Bold);
+
+        public static Button MakeButton(string text, Color accent, int width, int height)
+        {
+            Button b = new Button();
+            b.Text = text;
+            b.Width = width;
+            b.Height = height;
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = 1;
+            b.FlatAppearance.BorderColor = accent;
+            b.FlatAppearance.MouseOverBackColor = Color.FromArgb(
+                Math.Min(255, accent.R / 3 + 25),
+                Math.Min(255, accent.G / 3 + 25),
+                Math.Min(255, accent.B / 3 + 25));
+            b.BackColor = Card;
+            b.ForeColor = Text;
+            b.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            b.Cursor = Cursors.Hand;
+            return b;
+        }
+
+        public static Button MakePrimaryButton(string text, Color bg, int width, int height)
+        {
+            Button b = MakeButton(text, bg, width, height);
+            b.BackColor = bg;
+            b.ForeColor = Color.White;
+            b.FlatAppearance.MouseOverBackColor = ControlPaint.Light(bg, 0.15f);
+            return b;
+        }
+
+        public static TextBox MakeTextBox(string text, int width)
+        {
+            TextBox tb = new TextBox();
+            tb.Text = text;
+            tb.Width = width;
+            tb.BackColor = Bg;
+            tb.ForeColor = Text;
+            tb.BorderStyle = BorderStyle.FixedSingle;
+            tb.Font = BodyFont;
+            return tb;
+        }
+
+        public static Label MakeLabel(string text, Font f, Color c)
+        {
+            Label l = new Label();
+            l.Text = text;
+            l.Font = f;
+            l.ForeColor = c;
+            l.AutoSize = true;
+            l.BackColor = Color.Transparent;
+            return l;
+        }
+
+        public static Panel MakeCard(int pad)
+        {
+            Panel p = new Panel();
+            p.BackColor = Card;
+            p.Padding = new Padding(pad);
+            return p;
+        }
+
+        public static void StyleListView(ListView lv)
+        {
+            lv.BackColor = Bg;
+            lv.ForeColor = Text;
+            lv.BorderStyle = BorderStyle.FixedSingle;
+            lv.FullRowSelect = true;
+            lv.GridLines = false;
+            lv.Font = BodyFont;
+            lv.View = View.Details;
+        }
+    }
+
+    public class DoubleBufferedPanel : Panel
+    {
+        public DoubleBufferedPanel()
+        {
+            this.DoubleBuffered = true;
+            this.ResizeRedraw = true;
+            this.SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        }
+    }
+
+    public abstract class HubModule : UserControl
+    {
+        public abstract string ModuleId { get; }
+        public abstract string ModuleTitle { get; }
+        public abstract string ModuleIcon { get; }
+        public abstract string ModuleDescription { get; }
+        public abstract Color ModuleAccent { get; }
+
+        public virtual void OnActivated() { }
+        public virtual void OnDeactivated() { }
+        public virtual bool HandleKeyDown(Keys key) { return false; }
+        public virtual bool HandleKeyUp(Keys key) { return false; }
+
+        protected HubModule()
+        {
+            this.Dock = DockStyle.Fill;
+            this.BackColor = Theme.Bg;
+            this.ForeColor = Theme.Text;
+            this.DoubleBuffered = true;
+        }
+    }
+
+    /// <summary>
+    /// Low-latency PCM waveOut audio engine (winmm.dll) for emulators, synth piano, and UI chimes.
+    /// Zero external dependencies — works natively on Windows RT 8.1 ARM32 and Windows 10/11 x64.
+    /// </summary>
+    public class WaveOutEngine : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WAVEFORMATEX
+        {
+            public ushort wFormatTag;
+            public ushort nChannels;
+            public uint nSamplesPerSec;
+            public uint nAvgBytesPerSec;
+            public ushort nBlockAlign;
+            public ushort wBitsPerSample;
+            public ushort cbSize;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WAVEHDR
+        {
+            public IntPtr lpData;
+            public uint dwBufferLength;
+            public uint dwBytesRecorded;
+            public IntPtr dwUser;
+            public uint dwFlags;
+            public uint dwLoops;
+            public IntPtr lpNext;
+            public IntPtr reserved;
+        }
+
+        [DllImport("winmm.dll")]
+        private static extern int waveOutOpen(out IntPtr hWaveOut, int uDeviceID, ref WAVEFORMATEX lpFormat, IntPtr dwCallback, IntPtr dwInstance, int dwFlags);
+        [DllImport("winmm.dll")]
+        private static extern int waveOutPrepareHeader(IntPtr hWaveOut, IntPtr lpWaveOutHdr, int uSize);
+        [DllImport("winmm.dll")]
+        private static extern int waveOutUnprepareHeader(IntPtr hWaveOut, IntPtr lpWaveOutHdr, int uSize);
+        [DllImport("winmm.dll")]
+        private static extern int waveOutWrite(IntPtr hWaveOut, IntPtr lpWaveOutHdr, int uSize);
+        [DllImport("winmm.dll")]
+        private static extern int waveOutReset(IntPtr hWaveOut);
+        [DllImport("winmm.dll")]
+        private static extern int waveOutClose(IntPtr hWaveOut);
+
+        private const int WAVE_MAPPER = -1;
+        private const uint WHDR_DONE = 1;
+        private const int NUM_BUFS = 6;
+
+        private IntPtr _hWave = IntPtr.Zero;
+        private readonly int _sampleRate;
+        private readonly int _samplesPerBuf;
+        private readonly IntPtr[] _hdrPtrs = new IntPtr[NUM_BUFS];
+        private readonly IntPtr[] _dataPtrs = new IntPtr[NUM_BUFS];
+        private readonly int _bufBytes;
+        private int _nextIdx = 0;
+        private bool _ok = false;
+        private readonly object _lock = new object();
+
+        public bool IsOpen { get { return _ok; } }
+        public int SampleRate { get { return _sampleRate; } }
+
+        public WaveOutEngine(int sampleRate, int samplesPerBuf)
+        {
+            _sampleRate = sampleRate;
+            _samplesPerBuf = samplesPerBuf;
+            _bufBytes = samplesPerBuf * 2; // 16-bit mono PCM
+
+            WAVEFORMATEX fmt = new WAVEFORMATEX();
+            fmt.wFormatTag = 1; // PCM
+            fmt.nChannels = 1;
+            fmt.nSamplesPerSec = (uint)sampleRate;
+            fmt.wBitsPerSample = 16;
+            fmt.nBlockAlign = 2;
+            fmt.nAvgBytesPerSec = (uint)(sampleRate * 2);
+            fmt.cbSize = 0;
+
+            try
+            {
+                int res = waveOutOpen(out _hWave, WAVE_MAPPER, ref fmt, IntPtr.Zero, IntPtr.Zero, 0);
+                if (res != 0 || _hWave == IntPtr.Zero)
+                {
+                    _ok = false;
+                    return;
+                }
+                int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
+                for (int i = 0; i < NUM_BUFS; i++)
+                {
+                    _dataPtrs[i] = Marshal.AllocHGlobal(_bufBytes);
+                    byte[] zeros = new byte[_bufBytes];
+                    Marshal.Copy(zeros, 0, _dataPtrs[i], _bufBytes);
+                    WAVEHDR hdr = new WAVEHDR();
+                    hdr.lpData = _dataPtrs[i];
+                    hdr.dwBufferLength = (uint)_bufBytes;
+                    hdr.dwFlags = 0;
+                    _hdrPtrs[i] = Marshal.AllocHGlobal(hdrSize);
+                    Marshal.StructureToPtr(hdr, _hdrPtrs[i], false);
+                    waveOutPrepareHeader(_hWave, _hdrPtrs[i], hdrSize);
+                    // Mark initially done so WriteSamples can reuse immediately
+                    Marshal.WriteInt32(_hdrPtrs[i], Marshal.OffsetOf(typeof(WAVEHDR), "dwFlags").ToInt32(), (int)(WHDR_DONE | 2));
+                }
+                _ok = true;
+            }
+            catch
+            {
+                _ok = false;
+            }
+        }
+
+        public void WriteSamples(short[] samples, int count)
+        {
+            if (!_ok || samples == null || count <= 0) return;
+            lock (_lock)
+            {
+                if (!_ok) return;
+                int n = Math.Min(count, _samplesPerBuf);
+                int flagOff = Marshal.OffsetOf(typeof(WAVEHDR), "dwFlags").ToInt32();
+                int lenOff = Marshal.OffsetOf(typeof(WAVEHDR), "dwBufferLength").ToInt32();
+                int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
+
+                for (int attempt = 0; attempt < NUM_BUFS; attempt++)
+                {
+                    int idx = (_nextIdx + attempt) % NUM_BUFS;
+                    uint flags = (uint)Marshal.ReadInt32(_hdrPtrs[idx], flagOff);
+                    if ((flags & WHDR_DONE) != 0)
+                    {
+                        Marshal.Copy(samples, 0, _dataPtrs[idx], n);
+                        Marshal.WriteInt32(_hdrPtrs[idx], lenOff, n * 2);
+                        waveOutWrite(_hWave, _hdrPtrs[idx], hdrSize);
+                        _nextIdx = (idx + 1) % NUM_BUFS;
+                        return;
+                    }
+                }
+            }
+        }
+
+        public static void PlayToneAsync(double freqHz, int durationMs, double volume)
+        {
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    int sr = 22050;
+                    int count = Math.Max(128, sr * durationMs / 1000);
+                    short[] pcm = new short[count];
+                    double step = 2.0 * Math.PI * freqHz / sr;
+                    for (int i = 0; i < count; i++)
+                    {
+                        double env = 1.0;
+                        if (i < 120) env = i / 120.0;
+                        else if (i > count - 300) env = Math.Max(0.0, (count - i) / 300.0);
+                        pcm[i] = (short)(Math.Sin(i * step) * 28000.0 * volume * env);
+                    }
+                    using (WaveOutEngine w = new WaveOutEngine(sr, count))
+                    {
+                        if (w.IsOpen)
+                        {
+                            w.WriteSamples(pcm, count);
+                            System.Threading.Thread.Sleep(durationMs + 40);
+                        }
+                    }
+                }
+                catch { }
+            });
+        }
+
+        public void Dispose()
+        {
+            lock (_lock)
+            {
+                if (!_ok && _hWave == IntPtr.Zero) return;
+                _ok = false;
+                try
+                {
+                    if (_hWave != IntPtr.Zero)
+                    {
+                        waveOutReset(_hWave);
+                        int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
+                        for (int i = 0; i < NUM_BUFS; i++)
+                        {
+                            if (_hdrPtrs[i] != IntPtr.Zero)
+                            {
+                                waveOutUnprepareHeader(_hWave, _hdrPtrs[i], hdrSize);
+                                Marshal.FreeHGlobal(_hdrPtrs[i]);
+                                _hdrPtrs[i] = IntPtr.Zero;
+                            }
+                            if (_dataPtrs[i] != IntPtr.Zero)
+                            {
+                                Marshal.FreeHGlobal(_dataPtrs[i]);
+                                _dataPtrs[i] = IntPtr.Zero;
+                            }
+                        }
+                        waveOutClose(_hWave);
+                        _hWave = IntPtr.Zero;
+                    }
+                }
+                catch { }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Native USB Gamepad reader via winmm.dll joyGetPosEx (works with Xbox / DirectInput / USB pads on Windows RT 8.1).
+    /// </summary>
+    public static class UsbGamepad
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOYINFOEX
+        {
+            public int dwSize;
+            public int dwFlags;
+            public int dwXpos;
+            public int dwYpos;
+            public int dwZpos;
+            public int dwRpos;
+            public int dwUpos;
+            public int dwVpos;
+            public int dwButtons;
+            public int dwButtonNumber;
+            public int dwPOV;
+            public int dwReserved1;
+            public int dwReserved2;
+        }
+
+        [DllImport("winmm.dll")]
+        private static extern int joyGetPosEx(int uJoyID, ref JOYINFOEX pji);
+
+        public const int BTN_A = 0x01;
+        public const int BTN_B = 0x02;
+        public const int BTN_SELECT = 0x04;
+        public const int BTN_START = 0x08;
+        public const int BTN_UP = 0x10;
+        public const int BTN_DOWN = 0x20;
+        public const int BTN_LEFT = 0x40;
+        public const int BTN_RIGHT = 0x80;
+
+        public static int Poll(int joyId, out bool connected)
+        {
+            connected = false;
+            try
+            {
+                JOYINFOEX ji = new JOYINFOEX();
+                ji.dwSize = Marshal.SizeOf(typeof(JOYINFOEX));
+                ji.dwFlags = 0xFF; // JOY_RETURNALL
+                if (joyGetPosEx(joyId, ref ji) != 0) return 0;
+                connected = true;
+                int mask = 0;
+                if (ji.dwXpos < 18000) mask |= BTN_LEFT;
+                if (ji.dwXpos > 47000) mask |= BTN_RIGHT;
+                if (ji.dwYpos < 18000) mask |= BTN_UP;
+                if (ji.dwYpos > 47000) mask |= BTN_DOWN;
+                if (ji.dwPOV != 65535 && ji.dwPOV >= 0 && ji.dwPOV <= 36000)
+                {
+                    int pov = ji.dwPOV;
+                    if (pov >= 31500 || pov <= 4500) mask |= BTN_UP;
+                    if (pov >= 4500 && pov <= 13500) mask |= BTN_RIGHT;
+                    if (pov >= 13500 && pov <= 22500) mask |= BTN_DOWN;
+                    if (pov >= 22500 && pov <= 31500) mask |= BTN_LEFT;
+                }
+                if ((ji.dwButtons & 1) != 0) mask |= BTN_A;
+                if ((ji.dwButtons & 2) != 0) mask |= BTN_B;
+                if ((ji.dwButtons & 4) != 0) mask |= BTN_B;
+                if ((ji.dwButtons & 8) != 0) mask |= BTN_A;
+                if ((ji.dwButtons & 64) != 0 || (ji.dwButtons & 256) != 0) mask |= BTN_SELECT;
+                if ((ji.dwButtons & 128) != 0 || (ji.dwButtons & 512) != 0) mask |= BTN_START;
+                return mask;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+    }
+
+    public static class AppPaths
+    {
+        private static string _writableRoot;
+        public static string BaseDir
+        {
+            get
+            {
+                if (_writableRoot != null) return _writableRoot;
+                string exeDir = "";
+                try { exeDir = System.IO.Path.GetDirectoryName(typeof(AppPaths).Assembly.Location); } catch { }
+                if (string.IsNullOrEmpty(exeDir)) exeDir = AppDomain.CurrentDomain.BaseDirectory;
+                try
+                {
+                    string probe = System.IO.Path.Combine(exeDir, "ROMS");
+                    if (!System.IO.Directory.Exists(probe)) System.IO.Directory.CreateDirectory(probe);
+                    _writableRoot = exeDir;
+                    return _writableRoot;
+                }
+                catch
+                {
+                    string docs = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Surface2Hub");
+                    try { System.IO.Directory.CreateDirectory(docs); } catch { }
+                    _writableRoot = docs;
+                    return _writableRoot;
+                }
+            }
+        }
+        public static string RomsDir
+        {
+            get
+            {
+                string d = System.IO.Path.Combine(BaseDir, "ROMS");
+                try { if (!System.IO.Directory.Exists(d)) System.IO.Directory.CreateDirectory(d); } catch { }
+                return d;
+            }
+        }
+        public static string SavesDir
+        {
+            get
+            {
+                string d = System.IO.Path.Combine(RomsDir, "SAVES");
+                try { if (!System.IO.Directory.Exists(d)) System.IO.Directory.CreateDirectory(d); } catch { }
+                return d;
+            }
+        }
+        public static string NotesDir
+        {
+            get
+            {
+                string d = System.IO.Path.Combine(BaseDir, "NOTES");
+                try { if (!System.IO.Directory.Exists(d)) System.IO.Directory.CreateDirectory(d); } catch { }
+                return d;
+            }
+        }
+        public static string ConfigFile { get { return System.IO.Path.Combine(BaseDir, "Surface2Hub.cfg"); } }
+    }
+
+    public static class AppConfig
+    {
+        private static readonly Dictionary<string, string> _kv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        static AppConfig()
+        {
+            Load();
+        }
+
+        public static void Load()
+        {
+            try
+            {
+                if (!System.IO.File.Exists(AppPaths.ConfigFile)) return;
+                foreach (string raw in System.IO.File.ReadAllLines(AppPaths.ConfigFile))
+                {
+                    string line = raw.Trim();
+                    if (line.Length == 0 || line.StartsWith("#")) continue;
+                    int eq = line.IndexOf('=');
+                    if (eq > 0)
+                        _kv[line.Substring(0, eq).Trim()] = line.Substring(eq + 1).Trim();
+                }
+            }
+            catch { }
+        }
+
+        public static string Get(string key, string defVal)
+        {
+            string v;
+            return _kv.TryGetValue(key, out v) ? v : defVal;
+        }
+
+        public static void Set(string key, string val)
+        {
+            _kv[key] = val ?? "";
+            Save();
+        }
+
+        public static void Save()
+        {
+            try
+            {
+                List<string> lines = new List<string>();
+                lines.Add("# Surface2Hub Configuration");
+                foreach (KeyValuePair<string, string> p in _kv)
+                    lines.Add(p.Key + "=" + p.Value);
+                System.IO.File.WriteAllLines(AppPaths.ConfigFile, lines.ToArray());
+            }
+            catch { }
+        }
+    }
+}
