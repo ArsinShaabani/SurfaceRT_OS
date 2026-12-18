@@ -541,7 +541,7 @@ def build_usb_files_zip(zip_path, loader, kernel, modules, platform=DEFAULT_PLAT
         zf.writestr("SRTOS/PLATFORM", ("%s\n%s\n%s\n%s\n" % (
             platform, soc["board"], soc["soc"], soc["cpu"])).encode("utf-8"))
         zf.writestr("SRTOS/DEFAULT", b"srtos".ljust(16, b"\x00"))
-        zf.writestr("SRTOS/VERSION", ("SurfaceRT_OS 4.1.0 (Hardware Fix: USB3/eMMC/WiFi/Audio/Sleep)\n"
+        zf.writestr("SRTOS/VERSION", ("SurfaceRT_OS 4.2.0 (Wi-Fi Wake + MCLK Audio + Smart BootMaker)\n"
                                       "built %s\n" % time.strftime("%Y-%m-%d %H:%M:%S")).encode("utf-8"))
         if ssid:
             zf.writestr("SRTOS/WIFI.CFG", ("ssid=%s\npass=%s\n" % (ssid, pw)).encode("utf-8"))
@@ -559,9 +559,11 @@ def build_usb_files_zip(zip_path, loader, kernel, modules, platform=DEFAULT_PLAT
                 p = fw_dir / fname
                 if p.is_file() and p.stat().st_size >= 1024:
                     zf.writestr("FIRMWARE/%s" % fname.upper(), p.read_bytes())
-        bcd_helper = ROOT / "tools" / "usb" / "make-bcd-fastboot.ps1"
-        if bcd_helper.is_file():
-            zf.writestr("make-bcd-fastboot.ps1", bcd_helper.read_bytes())
+        for helper in ("SurfaceRT_OS-BootMaker.cmd", "bootmaker.ps1",
+                       "make-bcd-fastboot.cmd", "make-bcd-fastboot.ps1"):
+            hp = ROOT / "tools" / "usb" / helper
+            if hp.is_file():
+                zf.writestr(helper, hp.read_bytes())
     return zip_path
 
 
@@ -584,7 +586,7 @@ def build_esp(build_dir, size, loader, kernel, modules, platform=DEFAULT_PLATFOR
                 ("%s\n%s\n%s\n%s\n" %
                  (platform, soc["board"], soc["soc"], soc["cpu"])).encode())
     fs.add_file("/SRTOS/DEFAULT", b"srtos".ljust(16, b"\x00"))
-    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 4.1.0 (Hardware Fix: USB3/eMMC/WiFi/Audio/Sleep)\n"
+    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 4.2.0 (Wi-Fi Wake + MCLK Audio + Smart BootMaker)\n"
                                    "built %s\n" % time.strftime("%Y-%m-%d %H:%M:%S")
                                    ).encode())
 
@@ -663,8 +665,10 @@ def emit_usb_package(out_dir, platform, image_path):
     shutil.copy2(image_path, pkg / "srtos-usb.img")
     for name in ("flash-windows.ps1", "flash-linux.sh", "device-check.ps1",
                  "install-esp.ps1", "install-dualboot.cmd",
-                 "restore-windows-boot.cmd", "make-bcd-fastboot.ps1",
-                 "verify_stick.py", "srtos_usb_creator.py"):
+                 "restore-windows-boot.cmd", "SurfaceRT_OS-BootMaker.cmd",
+                 "bootmaker.ps1", "make-bcd-fastboot.cmd",
+                 "make-bcd-fastboot.ps1", "verify_stick.py",
+                 "srtos_usb_creator.py"):
         shutil.copy2(ROOT / "tools" / "usb" / name, pkg / name)
     if (ROOT / "tools" / "fetch_wifi_firmware.py").exists():
         shutil.copy2(ROOT / "tools" / "fetch_wifi_firmware.py",

@@ -611,7 +611,7 @@ static void draw_home_launcher(void)
     fb_fill_gradient_v(0, 0, w, 68, th->bar_top, th->bar_bot);
     fb_fill_rect(0, 68, w, 3, th->accent);
 
-    fb_draw_text(28, 12, "SurfaceRT_OS v4.1 Ultimate", 0x00FFFFFF, 0, 3);
+    fb_draw_text(28, 12, "SurfaceRT_OS v4.2 Ultimate", 0x00FFFFFF, 0, 3);
     snprintf(bar, sizeof(bar), "%s | %s (%d/4 Cores) | %d Apps | IP %s",
              SRTOS_BOARD_NAME, SRTOS_SOC_NAME, tegra_smp_online_count(), cnt, ip);
     fb_draw_text(28, 44, bar, 0x00A8C8E4, 0, 1);

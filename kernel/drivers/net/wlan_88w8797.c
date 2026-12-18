@@ -515,6 +515,12 @@ static int init_sdio_ioport(void)
     if (fn1_rd(W.reg->card_misc, &reg) == 0) {
         (void)fn1_wr(W.reg->card_misc, (u8)(reg | BIT(4))); /* AUTO_RE_ENABLE_INT */
     }
+    /* Wake Marvell SD8797/SD8897 card CPU out of sleep (CONFIGURATION_REG 0x00
+     * = HOST_POWER_UP BIT(1) = 0x02) so reg 0x30 asserts IO_READY|DN_LD_CARD_RDY
+     * instead of staying asleep at 0x04 (CIS_CARD_RDY only)! */
+    (void)fn1_wr(W.reg->int_mask, 0x00u);
+    (void)fn1_wr(0x00u, 0x02u); /* HOST_POWER_UP */
+    mdelay(25);
     return 0;
 }
 
@@ -589,14 +595,33 @@ static int prog_firmware_w_helper(void)
         u8 b0 = 0, b1 = 0;
         u32 txlen, blocks;
 
-        if (poll_card_status(0x09u, 500u) != 0) {
-            snprintf(g_last_err, sizeof(g_last_err),
-                     "FW poll @ %u reg=0x%02x val=0x%02x",
-                     offset, W.reg->poll_reg, g_last_poll_val);
-            pr_err("wlan: FW poll timeout @ %u (reg 0x%02x=0x%02x)\n",
-                   offset, W.reg->poll_reg, g_last_poll_val);
-            pmm_free_pages(fw, FW_MAX_SIZE / PAGE_SIZE);
-            return -1;
+        if (poll_card_status(0x09u, 400u) != 0) {
+            /* On offset 0, retry wakeup pulse on CONFIGURATION_REG (0x00) */
+            int recovered = 0;
+            if (offset == 0u) {
+                (void)fn1_wr(0x00u, 0x00u);
+                mdelay(10);
+                (void)fn1_wr(0x00u, 0x02u); /* HOST_POWER_UP */
+                mdelay(30);
+                if (poll_card_status(0x09u, 500u) == 0) {
+                    recovered = 1;
+                } else if (poll_card_status(0x01u, 200u) == 0) {
+                    /* Some SD8797 bootROM revs assert DN_LD_CARD_RDY (0x01) */
+                    recovered = 1;
+                }
+            }
+            if (!recovered) {
+                u8 r00 = 0, r60 = 0, r61 = 0;
+                (void)fn1_rd(0x00u, &r00);
+                (void)fn1_rd(W.reg->status0, &r60);
+                (void)fn1_rd(W.reg->status1, &r61);
+                snprintf(g_last_err, sizeof(g_last_err),
+                         "FW poll@%u r30=%02x r00=%02x fw=%02x%02x io=%x",
+                         offset, g_last_poll_val, r00, r61, r60, W.ioport);
+                pr_err("wlan: %s\n", g_last_err);
+                pmm_free_pages(fw, FW_MAX_SIZE / PAGE_SIZE);
+                return -1;
+            }
         }
         len = 0;
         for (i = 0; i < 200u; i++) {
@@ -966,9 +991,14 @@ int wlan_init(void)
     pr_info("wlan: probing %s on sdmmc%d (SDIO)\n", PLATFORM_WIFI_NAME,
             SDIO_HOST_INDEX);
 
+    /* Always reset bus to 400 kHz / 1-bit & SDIO soft-reset so RELOAD FW works cleanly */
+    (void)sdio_set_bus_width(SDIO_HOST_INDEX, 1);
+    (void)sdio_set_clock(SDIO_HOST_INDEX, 400000u);
+    (void)sdio_writeb(SDIO_HOST_INDEX, 0u, 0x06u, 0x08u);
+    mdelay(15);
+
     if (sdio_cmd(SDIO_HOST_INDEX, 5, 0, 0, resp) != 0) {
-        /* Try SDIO CCCR soft-reset and retry CMD5(0). */
-        (void)sdio_writeb(SDIO_HOST_INDEX, 0u, 0x06u, 0x08u);
+        (void)sdio_cmd(SDIO_HOST_INDEX, 0, 0, 0, 0);
         mdelay(10);
         if (sdio_cmd(SDIO_HOST_INDEX, 5, 0, 0, resp) != 0) {
             set_wlan_err("SDIO CMD5(0) no response");

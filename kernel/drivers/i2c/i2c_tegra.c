@@ -68,6 +68,16 @@ int i2c_init(void)
     return alive ? 0 : -1;
 }
 
+static void i2c_recover(uptr base)
+{
+    writel(0xFFFFFFFFu, base + I2C_INT_STATUS);
+    i2c_flush_fifos(base);
+    writel(I2C_CNFG_NEW_MASTER | I2C_CNFG_PACKET_MODE_EN | I2C_CNFG_DEBOUNCE_2,
+           base + I2C_CNFG);
+    i2c_config_load(base);
+    writel(0xFFFFFFFFu, base + I2C_INT_STATUS);
+}
+
 static int i2c_packet_xfer(uptr base, u8 addr, int is_read, int repeat_start,
                            u8 *buf, u32 len)
 {
@@ -103,13 +113,12 @@ static int i2c_packet_xfer(uptr base, u8 addr, int is_read, int repeat_start,
             while (((readl(base + I2C_FIFO_STATUS) >> 4) & 0xFu) == 0u) {
                 u32 st = readl(base + I2C_INT_STATUS);
                 if (st & (I2C_INT_NO_ACK | I2C_INT_ARB_LOST)) {
-                    writel(0xFFFFFFFFu, base + I2C_INT_STATUS);
-                    i2c_flush_fifos(base);
+                    i2c_recover(base);
                     return -1;
                 }
                 if ((clock_uptime_us() - start) > (u64)I2C_TIMEOUT_US ||
                     ++spin > I2C_SPIN_MAX) {
-                    i2c_flush_fifos(base);
+                    i2c_recover(base);
                     return -1;
                 }
             }
@@ -121,13 +130,12 @@ static int i2c_packet_xfer(uptr base, u8 addr, int is_read, int repeat_start,
             while ((readl(base + I2C_FIFO_STATUS) & 0xFu) == 0u) {
                 u32 st = readl(base + I2C_INT_STATUS);
                 if (st & (I2C_INT_NO_ACK | I2C_INT_ARB_LOST)) {
-                    writel(0xFFFFFFFFu, base + I2C_INT_STATUS);
-                    i2c_flush_fifos(base);
+                    i2c_recover(base);
                     return -1;
                 }
                 if ((clock_uptime_us() - start) > (u64)I2C_TIMEOUT_US ||
                     ++spin > I2C_SPIN_MAX) {
-                    i2c_flush_fifos(base);
+                    i2c_recover(base);
                     return -1;
                 }
             }
@@ -144,8 +152,7 @@ static int i2c_packet_xfer(uptr base, u8 addr, int is_read, int repeat_start,
     for (;;) {
         u32 st = readl(base + I2C_INT_STATUS);
         if (st & (I2C_INT_NO_ACK | I2C_INT_ARB_LOST)) {
-            writel(0xFFFFFFFFu, base + I2C_INT_STATUS);
-            i2c_flush_fifos(base);
+            i2c_recover(base);
             return -1;
         }
         if (st & (I2C_INT_PACKET_XFER_COMPLETE | I2C_INT_ALL_PACKETS_COMPLETE)) {
@@ -154,8 +161,7 @@ static int i2c_packet_xfer(uptr base, u8 addr, int is_read, int repeat_start,
         }
         if ((clock_uptime_us() - start) > (u64)I2C_TIMEOUT_US ||
             ++spin > I2C_SPIN_MAX) {
-            writel(0xFFFFFFFFu, base + I2C_INT_STATUS);
-            i2c_flush_fifos(base);
+            i2c_recover(base);
             return -1;
         }
     }
@@ -217,9 +223,8 @@ int i2c_write_reg(int bus, u8 addr, u8 reg, u8 val)
 int i2c_probe(int bus, u8 addr)
 {
     u8 tmp = 0;
-    if (i2c_read_reg(bus, addr, 0x00u, &tmp) == 0) {
-        return 0;
-    }
+    /* Use a clean 1-byte READ (repeat_start=0) so NACKs always end with a
+     * proper STOP condition and never wedge the Tegra I2C state machine. */
     return i2c_xfer_buf(bus, addr, 0, 0, &tmp, 1u);
 }
 

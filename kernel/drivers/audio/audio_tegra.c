@@ -74,63 +74,103 @@ void audio_synth_tone(s16 *out, u32 samples, u32 freq_hz,
 #define I2S1_CH_CTRL      0x0Cu
 #define AHUB_XBAR_BASE    (TEGRA_AHUB_BASE + 0x800u)
 #define XBAR_I2S1_RX0     0x14u /* TRM p.1827: BIT(0) = APBIF_TX0 */
+#define CAR_CLK_SRC_I2S1  0x100u /* TRM p.309: [31:30]=3(CLK_M), [7:0]=div */
+#define PMC_CLK_OUT_CNTRL 0x1A8u /* TRM p.615: BIT(2)=CLK1_FORCE_ENABLE (12MHz MCLK) */
 #define TEGRA_CLK_I2S1    11
 #define TEGRA_CLK_D_AUDIO 106  /* CLK_ENB_V bit 10: AHUB/APBIF clock domain */
 #define TEGRA_CLK_APB2APE 107  /* CLK_ENB_V bit 11: APB-to-APE bridge */
-#define WM8962_I2C_BUS    0    /* Surface 2 I2C-0 (0x7000C000) */
 #define WM8962_I2C_ADDR   0x1Au
+#define RT5640_I2C_ADDR   0x1Cu
 
 static int g_hw_ready;
 static int g_hw_tried;
-static int g_codec_ok;
+static int g_codec_kind; /* 0=none, 1=WM8962, 2=RT5640 */
+static int g_codec_bus = -1;
 static int g_volume = 75;
 static int g_muted;
 static char g_audio_status[64] = "not probed";
 
-static int wm8962_wr16(u16 reg, u16 val)
+static int wm8962_wr16(int bus, u16 reg, u16 val)
 {
     u8 buf[4];
     buf[0] = (u8)(reg >> 8);
     buf[1] = (u8)(reg & 0xFFu);
     buf[2] = (u8)(val >> 8);
     buf[3] = (u8)(val & 0xFFu);
-    return i2c_xfer_buf(WM8962_I2C_BUS, WM8962_I2C_ADDR, buf, 4u, 0, 0);
+    return i2c_xfer_buf(bus, WM8962_I2C_ADDR, buf, 4u, 0, 0);
 }
 
-static int wm8962_rd16(u16 reg, u16 *out)
+static int wm8962_rd16(int bus, u16 reg, u16 *out)
 {
     u8 tx[2], rx[2] = { 0, 0 };
     tx[0] = (u8)(reg >> 8);
     tx[1] = (u8)(reg & 0xFFu);
-    if (i2c_xfer_buf(WM8962_I2C_BUS, WM8962_I2C_ADDR, tx, 2u, rx, 2u) != 0) {
+    if (i2c_xfer_buf(bus, WM8962_I2C_ADDR, tx, 2u, rx, 2u) != 0) {
         return -1;
     }
     if (out) *out = ((u16)rx[0] << 8) | (u16)rx[1];
     return 0;
 }
 
-static void wm8962_apply_volume(void)
+static int rt5640_wr16(int bus, u8 reg, u16 val)
+{
+    u8 buf[3];
+    buf[0] = reg;
+    buf[1] = (u8)(val >> 8);
+    buf[2] = (u8)(val & 0xFFu);
+    return i2c_xfer_buf(bus, RT5640_I2C_ADDR, buf, 3u, 0, 0);
+}
+
+static int rt5640_rd16(int bus, u8 reg, u16 *out)
+{
+    u8 rx[2] = { 0, 0 };
+    if (i2c_xfer_buf(bus, RT5640_I2C_ADDR, &reg, 1u, rx, 2u) != 0) {
+        return -1;
+    }
+    if (out) *out = ((u16)rx[0] << 8) | (u16)rx[1];
+    return 0;
+}
+
+static void codec_apply_volume(void)
 {
     u16 step;
-    if (!g_codec_ok) return;
-    /* WM8962 SPKOUTL/R (R0x28/R0x29) & HPOUTL/R (R0x02/R0x03): 0x00..0x7F + VU(BIT8) */
-    step = g_muted ? 0u : (u16)(0x30u + ((u32)g_volume * 0x4Fu) / 100u);
-    if (step > 0x7Fu) step = 0x7Fu;
-    (void)wm8962_wr16(0x0028u, (u16)(0x0100u | step)); /* SPKOUTL + VU */
-    (void)wm8962_wr16(0x0029u, (u16)(0x0100u | step)); /* SPKOUTR + VU */
-    (void)wm8962_wr16(0x0002u, (u16)(0x0100u | step)); /* HPOUTL + VU */
-    (void)wm8962_wr16(0x0003u, (u16)(0x0100u | step)); /* HPOUTR + VU */
+    if (g_codec_bus < 0 || !g_codec_kind) return;
+    if (g_codec_kind == 1) {
+        /* WM8962 SPKOUTL/R (R0x28/R0x29) & HPOUTL/R (R0x02/R0x03): 0x00..0x7F + VU(BIT8) */
+        step = g_muted ? 0u : (u16)(0x38u + ((u32)g_volume * 0x47u) / 100u);
+        if (step > 0x7Fu) step = 0x7Fu;
+        (void)wm8962_wr16(g_codec_bus, 0x0028u, (u16)(0x0100u | step));
+        (void)wm8962_wr16(g_codec_bus, 0x0029u, (u16)(0x0100u | step));
+        (void)wm8962_wr16(g_codec_bus, 0x0002u, (u16)(0x0100u | step));
+        (void)wm8962_wr16(g_codec_bus, 0x0003u, (u16)(0x0100u | step));
+    } else if (g_codec_kind == 2) {
+        /* RT5640 SPK_VOL (0x01) & HP_VOL (0x02): 0=max, 39=min; BIT15/BIT7=mute */
+        u16 atten = g_muted ? 0x8080u : (u16)(((100 - g_volume) * 31) / 100);
+        u16 v = g_muted ? 0xC8C8u : (u16)((atten << 8) | atten);
+        (void)rt5640_wr16(g_codec_bus, 0x01u, v);
+        (void)rt5640_wr16(g_codec_bus, 0x02u, v);
+    }
 }
 
 static void audio_hw_bringup_once(void)
 {
-    u16 dev_id = 0;
+    static const int probe_buses[] = { 0, 3, 4, 1, 2 };
+    u32 pmc_clk;
+    unsigned bi;
     if (g_hw_tried) {
         return;
     }
     g_hw_tried = 1;
 
-    /* 1. Enable Tegra 4 AHUB/APBIF/I2S1 clocks safely (never stalls boot) */
+    /* 1. Drive 12 MHz MCLK on PMC_CLK_OUT_1 (TRM p.615) so WM8962/RT5640 has
+     *    a live master clock even when Surface 2 UEFI leaves PLL_A off! */
+    pmc_clk = readl(TEGRA_PMC_BASE + PMC_CLK_OUT_CNTRL);
+    pmc_clk = (pmc_clk & ~(0x3u << 6)) | BIT(2); /* CLK1 = OSC_DIV1 (12 MHz), FORCE_ENABLE */
+    writel(pmc_clk, TEGRA_PMC_BASE + PMC_CLK_OUT_CNTRL);
+
+    /* 2. Configure CLK_SOURCE_I2S1 = CLK_M (12 MHz) / 8.5 (~1.411 MHz BCLK)
+     *    and enable APB2APE + D_AUDIO + I2S1 clocks cleanly. */
+    writel((3u << 30) | 15u, TEGRA_CAR_BASE + CAR_CLK_SRC_I2S1);
     tegra_clk_enable_unreset(TEGRA_CLK_APB2APE);
     tegra_clk_enable_unreset(TEGRA_CLK_D_AUDIO);
     tegra_clk_enable_unreset(TEGRA_CLK_I2S1);
@@ -149,40 +189,59 @@ static void audio_hw_bringup_once(void)
         g_hw_ready = 1;
     }
 
-    /* 2. Probe Wolfson WM8962BE specifically on Surface 2 I2C-0 @ 0x1A */
-    if (tegra_dev_accessible(TEGRA_CLK_I2C1) &&
-        wm8962_rd16(0x0000u, &dev_id) == 0 && (dev_id == 0x8962u || dev_id != 0xFFFFu)) {
-        g_codec_ok = 1;
-        /* Minimal non-destructive WM8962BE DAC + Class-D Speaker + HP enable */
-        (void)wm8962_wr16(0x0019u, 0x00C0u); /* PWR_MGMT_1: VMID_SEL=50k + BIAS_ENA */
-        (void)wm8962_wr16(0x001Au, 0x01F8u); /* PWR_MGMT_2: DACL/R + HPOUTL/R + SPKOUTL/R */
-        (void)wm8962_wr16(0x0004u, 0x0020u); /* CLOCKING1: SYSCLK_ENA */
-        (void)wm8962_wr16(0x0007u, 0x0002u); /* AUDIO_IF_0: 16-bit I2S */
-        (void)wm8962_wr16(0x0005u, 0x0000u); /* ADC_DAC_CTRL_1: unmute DAC */
-        (void)wm8962_wr16(0x0031u, 0x00C0u); /* CLASS_D_CTRL_1: SPKOUTL + SPKOUTR enable */
-        (void)wm8962_wr16(0x0069u, 0x0010u); /* SPKMIXL_ATTEN: DACL -> SPK */
-        (void)wm8962_wr16(0x006Au, 0x0010u); /* SPKMIXR_ATTEN: DACR -> SPK */
-        (void)wm8962_wr16(0x0064u, 0x0010u); /* HPMIXL: DACL -> HP */
-        (void)wm8962_wr16(0x0065u, 0x0010u); /* HPMIXR: DACR -> HP */
-        wm8962_apply_volume();
+    /* 3. Auto-probe Surface 2 / Surface RT audio codec (WM8962 @ 0x1A or RT5640 @ 0x1C) */
+    for (bi = 0; bi < ARRAY_SIZE(probe_buses) && !g_codec_kind; bi++) {
+        int bus = probe_buses[bi];
+        u16 id = 0;
+        if (wm8962_rd16(bus, 0x0000u, &id) == 0 && id == 0x8962u) {
+            g_codec_kind = 1;
+            g_codec_bus = bus;
+            (void)wm8962_wr16(bus, 0x0019u, 0x00C0u); /* PWR_MGMT_1: VMID + BIAS */
+            (void)wm8962_wr16(bus, 0x001Au, 0x01F8u); /* PWR_MGMT_2: DAC + HP + SPK */
+            (void)wm8962_wr16(bus, 0x0004u, 0x0020u); /* CLOCKING1: SYSCLK_ENA */
+            (void)wm8962_wr16(bus, 0x0007u, 0x0002u); /* AUDIO_IF_0: 16-bit I2S */
+            (void)wm8962_wr16(bus, 0x0005u, 0x0000u); /* Unmute DAC */
+            (void)wm8962_wr16(bus, 0x0031u, 0x00C0u); /* CLASS_D_CTRL_1: SPKL+SPKR */
+            (void)wm8962_wr16(bus, 0x0069u, 0x0010u); /* SPKMIXL: DACL */
+            (void)wm8962_wr16(bus, 0x006Au, 0x0010u); /* SPKMIXR: DACR */
+            (void)wm8962_wr16(bus, 0x0064u, 0x0010u); /* HPMIXL: DACL */
+            (void)wm8962_wr16(bus, 0x0065u, 0x0010u); /* HPMIXR: DACR */
+            codec_apply_volume();
+        } else if (rt5640_rd16(bus, 0xFEu, &id) == 0 && (id == 0x10ECu || id == 0x6231u)) {
+            g_codec_kind = 2;
+            g_codec_bus = bus;
+            (void)rt5640_wr16(bus, 0x61u, 0x9806u); /* PWR_DIG1: I2S1 + DACL/R */
+            (void)rt5640_wr16(bus, 0x63u, 0xB8F0u); /* PWR_ANLG1: VREF + MB + HP */
+            (void)rt5640_wr16(bus, 0x66u, 0x0F00u); /* PWR_MIXER: SPK/OUT mixers */
+            (void)rt5640_wr16(bus, 0x65u, 0xC800u); /* PWR_VOL: SPK + HP amps */
+            (void)rt5640_wr16(bus, 0x70u, 0x8000u); /* I2S1 SDP: 16-bit I2S */
+            (void)rt5640_wr16(bus, 0x46u, 0x0000u); /* SPK_L_MIX: unmute DACL */
+            (void)rt5640_wr16(bus, 0x47u, 0x0000u); /* SPK_R_MIX: unmute DACR */
+            (void)rt5640_wr16(bus, 0x8Eu, 0x0019u); /* HP amp enable */
+            (void)rt5640_wr16(bus, 0x81u, 0x0000u); /* Class-D speaker amp enable */
+            codec_apply_volume();
+        }
     }
 
     snprintf(g_audio_status, sizeof(g_audio_status),
-             "AHUB=%s | WM8962=%s | Vol %d%%",
+             "AHUB=%s | %s@i2c%d | Vol %d%%",
              g_hw_ready ? "ON" : "off",
-             g_codec_ok ? "OK" : "no-ack", g_volume);
+             g_codec_kind == 1 ? "WM8962" :
+             g_codec_kind == 2 ? "RT5640" : "no-codec",
+             g_codec_bus, g_volume);
     pr_info("audio: %s\n", g_audio_status);
 }
 
 int audio_init(void)
 {
-    /* Fast, zero-stall init at boot; full AHUB/WM8962 bringup triggers on
+    /* Fast, zero-stall init at boot; full AHUB/MCLK/Codec bringup triggers on
      * first tone/SFX or Control Panel volume/beep so boot never blocks! */
     g_hw_ready = 0;
     g_hw_tried = 0;
-    g_codec_ok = 0;
+    g_codec_kind = 0;
+    g_codec_bus = -1;
     snprintf(g_audio_status, sizeof(g_audio_status),
-             "AHUB+WM8962 Ready (lazy) | Vol %d%%", g_volume);
+             "AHUB+MCLK Ready (tap BEEP) | Vol %d%%", g_volume);
     pr_info("audio: %s\n", g_audio_status);
     return 0;
 }
@@ -193,18 +252,20 @@ void audio_set_volume(int percent)
     if (percent > 100) percent = 100;
     g_volume = percent;
     audio_hw_bringup_once();
-    wm8962_apply_volume();
+    codec_apply_volume();
     snprintf(g_audio_status, sizeof(g_audio_status),
-             "AHUB=%s | WM8962=%s | Vol %d%%",
+             "AHUB=%s | %s@i2c%d | Vol %d%%",
              g_hw_ready ? "ON" : "off",
-             g_codec_ok ? "OK" : "no-ack", g_volume);
+             g_codec_kind == 1 ? "WM8962" :
+             g_codec_kind == 2 ? "RT5640" : "no-codec",
+             g_codec_bus, g_volume);
 }
 
 int audio_get_volume(void) { return g_volume; }
 void audio_set_muted(int muted)
 {
     g_muted = muted ? 1 : 0;
-    wm8962_apply_volume();
+    codec_apply_volume();
 }
 int audio_is_muted(void) { return g_muted; }
 const char *audio_status_str(void) { return g_audio_status; }
