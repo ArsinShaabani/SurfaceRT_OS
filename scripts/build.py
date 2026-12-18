@@ -446,6 +446,7 @@ def build_tests(build, verbose, host_cc=None, run_tests=True):
                ROOT / "kernel" / "net" / "net.c",
                ROOT / "kernel" / "services" / "app_mgr.c",
                ROOT / "kernel" / "services" / "app_retro.c",
+               ROOT / "kernel" / "services" / "nes_core.c",
                ROOT / "kernel" / "services" / "ota_svc.c",
                ROOT / "boot" / "elfload.c"]
     extra_libs = ["-lws2_32"] if (IS_WINDOWS and "cl" not in Path(cc).name.lower()) else []

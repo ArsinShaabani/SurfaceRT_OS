@@ -22,6 +22,7 @@
 #include <srtos/app.h>
 #include <srtos/ota.h>
 #include <srtos/audio.h>
+#include <srtos/nes.h>
 #include "../boot/elfload.h"
 #include "../boot/efi.h"
 
@@ -1014,6 +1015,61 @@ static void test_v2_all_in_one_suite(void)
         memset(pcm, 0, sizeof(pcm));
         audio_synth_tone(pcm, 64, 440, 22050, AUDIO_WAVE_SQUARE, 80);
         CHECK(pcm[0] != 0);
+    }
+
+    /* 7. NES 6502 + PPU Emulator Core & Sega Genesis ROM Header Parser */
+    {
+        static u8 rom[16 + 16384 + 8192];
+        static struct nes_sys nes;
+        struct sega_rom_info sinfo;
+        u8 sega_hdr[512];
+
+        memset(rom, 0, sizeof(rom));
+        rom[0] = 'N'; rom[1] = 'E'; rom[2] = 'S'; rom[3] = 0x1A;
+        rom[4] = 1; /* 16 KiB PRG */
+        rom[5] = 1; /* 8 KiB CHR */
+
+        /* Tiny 6502 program at $C000:
+         *   LDA #$01; STA $4016; LDA #$00; STA $4016  (latch controller 1)
+         *   LDA $4016; STA $0010                      (read A button bit0 -> RAM $10)
+         *   LDA #$3F; STA $2006; LDA #$00; STA $2006  (PPUADDR = $3F00)
+         *   LDA #$16; STA $2007                       (palette[0] = $16 brick red)
+         *   JMP $C000                                 (loop)
+         */
+        static const u8 prog[] = {
+            0xA9, 0x01, 0x8D, 0x16, 0x40,
+            0xA9, 0x00, 0x8D, 0x16, 0x40,
+            0xAD, 0x16, 0x40, 0x85, 0x10,
+            0xA9, 0x3F, 0x8D, 0x06, 0x20,
+            0xA9, 0x00, 0x8D, 0x06, 0x20,
+            0xA9, 0x16, 0x8D, 0x07, 0x20,
+            0x4C, 0x00, 0xC0,
+        };
+        memcpy(rom + 16, prog, sizeof(prog));
+        /* RESET vector at $FFFC -> $C000 */
+        rom[16 + 0x3FFC] = 0x00;
+        rom[16 + 0x3FFD] = 0xC0;
+
+        CHECK_EQ(rom_detect_kind(rom, sizeof(rom), "game.nes"), ROM_KIND_NES);
+        CHECK_EQ(nes_load_rom(&nes, rom, sizeof(rom)), 0);
+        CHECK_EQ(nes.pc, 0xC000u);
+        nes_set_buttons(&nes, NES_BTN_A | NES_BTN_RIGHT);
+        nes_run_frame(&nes);
+        CHECK_EQ(nes.ram[0x10] & 1u, 1u);     /* A button read via $4016 */
+        CHECK_EQ(nes.pal[0], 0x16u);          /* PPU palette write via $2006/$2007 */
+        CHECK_EQ(nes.fb[0], 0xFFB53120u);     /* NTSC palette[0x16] rendered to fb */
+        CHECK_EQ(nes.frames, 1u);
+
+        /* Sega Mega Drive / Genesis header detection */
+        memset(sega_hdr, ' ', sizeof(sega_hdr));
+        memcpy(sega_hdr + 0x100, "SEGA MEGA DRIVE ", 16);
+        memcpy(sega_hdr + 0x150, "SONIC THE HEDGEHOG", 18);
+        memcpy(sega_hdr + 0x1F0, "JUE", 3);
+        CHECK_EQ(rom_detect_kind(sega_hdr, sizeof(sega_hdr), "sonic.md"),
+                 ROM_KIND_SEGA_GENESIS);
+        CHECK_EQ(sega_parse_header(sega_hdr, sizeof(sega_hdr), &sinfo), 1);
+        CHECK_EQ(strcmp(sinfo.title, "SONIC THE HEDGEHOG"), 0);
+        CHECK_EQ(strcmp(sinfo.region, "JUE"), 0);
     }
 }
 

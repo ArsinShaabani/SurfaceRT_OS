@@ -672,6 +672,15 @@ void fb_draw_icon(u32 x, u32 y, u32 size, const char *badge, u32 accent)
         fb_draw_box(x + 11, y + 13, size - 22, size - 30, accent, 0x00132C44);
         fb_fill_rect(x + size / 2u - 3, y + size - 17, 6, 6, accent);
         fb_fill_rect(x + 16, y + size - 11, size - 32, 3, accent);
+    } else if (strcmp(badge, "EMU") == 0) {
+        /* Portrait Handheld Console (Game screen top + D-pad & A/B bottom) */
+        fb_fill_round_rect(x + 14, y + 8, size - 28, size - 16, 4, 0x00162436);
+        fb_draw_box(x + 14, y + 8, size - 28, size - 16, accent, 0x00162436);
+        fb_fill_rect(x + 18, y + 12, size - 36, (size - 24) / 2u, 0x0010B981);
+        fb_fill_rect(x + 19, y + 32, 8, 2, 0x00FFFFFF);
+        fb_fill_rect(x + 22, y + 29, 2, 8, 0x00FFFFFF);
+        fb_fill_circle((int)(x + size - 20), (int)(y + 32), 2, 0x00EF4444);
+        fb_fill_circle((int)(x + size - 24), (int)(y + 36), 2, 0x00F59E0B);
     } else if (strcmp(badge, "PLAY") == 0) {
         /* Gamepad */
         fb_fill_round_rect(x + 10, y + 18, size - 20, size - 34, 8, 0x001E1630);

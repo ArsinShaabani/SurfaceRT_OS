@@ -47,6 +47,7 @@ void ui_draw_app_chrome(const char *title, const char *subtitle, u32 accent,
 /* Built-in modular app registrations */
 void app_display_register(void);
 void app_retro_register(void);
+void app_emu_register(void);
 void app_desk_register(void);
 void app_tools_register(void);
 void app_files_register(void);
@@ -57,7 +58,8 @@ void app_calc_register(void);
 void app_wifi_register(void);
 void app_system_register(void);
 
-/* Cross-app helper: launch a .ch8 ROM directly from File Explorer */
+/* Cross-app helpers: launch ROMs directly from File Explorer */
 int app_retro_load_rom_file(const char *vfs_path);
+int app_emu_load_rom_file(const char *vfs_path);
 
 #endif /* SRTOS_APP_H */

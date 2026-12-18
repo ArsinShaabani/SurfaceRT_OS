@@ -345,6 +345,11 @@ def test_images():
         check(rd.read("/SRTOS/DEFAULT")[:5] == b"srtos", "boot selector on the ESP")
         cfg = rd.read("/SRTOS/BOOT.CFG")
         check(b"kernel=KERNEL.ELF" in cfg, "boot config content")
+        roms_readme = rd.read("/ROMS/README.TXT")
+        check(b".NES" in roms_readme, "ESP always creates /ROMS/README.TXT")
+        demo_nes = rd.read("/ROMS/DEMO.NES")
+        check(demo_nes[:4] == b"NES\x1a" and len(demo_nes) == 16 + 16384 + 8192,
+              "ESP bundles playable /ROMS/DEMO.NES iNES 1.0 cartridge")
         with open(os.path.join(tmp, "srtos-usb.img"), "rb") as f:
             usb_bytes = f.read()
         check(usb_bytes[450] == 0xEE, "USB image has a protective MBR")

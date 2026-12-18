@@ -131,6 +131,13 @@ static void fe_activate(int idx)
         app_request_redraw();
         return;
     }
+    if (has_ext_ci(full, ".nes") || has_ext_ci(full, ".rom") ||
+        has_ext_ci(full, ".smd") || has_ext_ci(full, ".md") ||
+        has_ext_ci(full, ".gen")) {
+        if (app_emu_load_rom_file(full) == 0) {
+            return;
+        }
+    }
     if (has_ext_ci(full, ".ch8")) {
         if (app_retro_load_rom_file(full) == 0) {
             return;
@@ -162,7 +169,7 @@ static void fe_draw(void)
     int i;
 
     ui_draw_app_chrome("File Explorer", g_status, 0x00F39C12,
-                       "Tap folder/file | .SVC loads plugin | .CH8 launches Retro Console | Vol-Up/Down + Win");
+                       "Tap folder/file | .SVC plugin | .NES/.ROM/.SMD -> RetroEmu | .CH8 -> Console");
 
     if (g_viewing) {
         char hdr[128];
@@ -221,7 +228,11 @@ static void fe_draw(void)
         char row[112];
         const char *tag = (g_entries[i].type == VFS_DIR) ? "[DIR]"
                           : has_ext_ci(g_entries[i].name, ".svc") ? "[SVC]"
-                          : has_ext_ci(g_entries[i].name, ".ch8") ? "[ROM]"
+                          : (has_ext_ci(g_entries[i].name, ".nes") ||
+                             has_ext_ci(g_entries[i].name, ".rom") ||
+                             has_ext_ci(g_entries[i].name, ".smd") ||
+                             has_ext_ci(g_entries[i].name, ".md")  ||
+                             has_ext_ci(g_entries[i].name, ".ch8")) ? "[ROM]"
                           : "[FILE]";
         if (g_entries[i].type == VFS_DIR) {
             snprintf(row, sizeof(row), "%-6s  %s", tag, g_entries[i].name);

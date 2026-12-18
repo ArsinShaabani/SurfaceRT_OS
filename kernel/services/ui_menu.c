@@ -709,6 +709,7 @@ void ui_menu_thread(void *arg)
     /* Initialize modular app registry and register all built-in apps */
     app_mgr_init();
     app_display_register();
+    app_emu_register();
     app_retro_register();
     app_desk_register();
     app_files_register();
