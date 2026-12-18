@@ -380,6 +380,37 @@ int fb_blit_raw(u32 x, u32 y, u32 w, u32 h, const void *pixels, u32 stride,
     return 0;
 }
 
+/* Fast integer-scaled console viewport blitter (1x..10x + optional CRT scanlines) */
+int fb_blit_scaled(u32 dst_x, u32 dst_y, u32 src_w, u32 src_h, u32 scale,
+                   const u32 *pixels, int scanlines)
+{
+    u32 sy, sx, r, k;
+    u32 *tgt = fb_target();
+    if (!g_ready || !pixels || !src_w || !src_h || !scale) {
+        return -1;
+    }
+    for (sy = 0; sy < src_h; sy++) {
+        u32 base_y = dst_y + sy * scale;
+        if (base_y >= g_fb.height) break;
+        for (r = 0; r < scale && base_y + r < g_fb.height; r++) {
+            u32 *row = tgt + (uptr)(base_y + r) * g_fb.stride + dst_x;
+            int dim = (scanlines && scale >= 2u && r == scale - 1u);
+            const u32 *srow = pixels + (uptr)sy * src_w;
+            for (sx = 0; sx < src_w; sx++) {
+                u32 px = fb_pack(srow[sx]);
+                if (dim) {
+                    px = (px >> 1) & 0x7F7F7F7Fu;
+                }
+                for (k = 0; k < scale; k++) {
+                    *row++ = px;
+                }
+            }
+        }
+    }
+    fb_mark_dirty(dst_x, dst_y, src_w * scale, src_h * scale);
+    return 0;
+}
+
 void fb_flush(void)
 {
     /* The Surface RT panel is scanned out of normal memory: a DSB is all the

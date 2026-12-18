@@ -142,9 +142,11 @@ void platform_post_mount_init(void)
     void usb_start_threads(void);
     void touch_start_thread(void);
     int usb_net_init(void);
+    int audio_init(void);
     /* Called after root FAT32 is mounted and scheduler is initialized, so
-     * usbkbd/touch0 can spawn safely, wlan0 can load /firmware/88w8797.bin +
+     * usbhid/touch0 can spawn safely, wlan0 can load /firmware/88w8797.bin +
      * /srtos/wifi.cfg, and usb0 can register backup CDC-ECM / RNDIS USB tethering. */
+    (void)audio_init();
     usb_start_threads();
     touch_start_thread();
     (void)wlan_init();

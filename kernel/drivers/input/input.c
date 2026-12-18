@@ -57,6 +57,71 @@ char input_hid_translate(u8 hid_usage, u8 mods)
 
 static inline s32 iabs32(s32 v) { return v < 0 ? -v : v; }
 
+/* ----------------------------------- Console Gamepad Decoders (Testable) -- */
+int gamepad_decode_xinput(const u8 *rep, u32 len, struct gamepad_state *out)
+{
+    u16 b = 0;
+    s16 lx, ly;
+    if (!rep || !out || len < 10u || rep[0] != 0x00u || rep[1] < 0x14u) {
+        return -1;
+    }
+    if (rep[2] & 0x01u) b |= GP_UP;
+    if (rep[2] & 0x02u) b |= GP_DOWN;
+    if (rep[2] & 0x04u) b |= GP_LEFT;
+    if (rep[2] & 0x08u) b |= GP_RIGHT;
+    if (rep[2] & 0x10u) b |= GP_START;
+    if (rep[2] & 0x20u) b |= GP_SELECT;
+    if (rep[3] & 0x01u) b |= GP_L;
+    if (rep[3] & 0x02u) b |= GP_R;
+    if (rep[3] & 0x10u) b |= GP_A;
+    if (rep[3] & 0x20u) b |= GP_B;
+    if (rep[3] & 0x40u) b |= GP_X;
+    if (rep[3] & 0x80u) b |= GP_Y;
+
+    lx = (s16)((u16)rep[6] | ((u16)rep[7] << 8));
+    ly = (s16)((u16)rep[8] | ((u16)rep[9] << 8));
+    out->connected = 1;
+    out->lx = (s8)(lx >> 8);
+    out->ly = (s8)(-(ly >> 8));
+    if (out->lx < -48) b |= GP_LEFT;
+    if (out->lx >  48) b |= GP_RIGHT;
+    if (out->ly < -48) b |= GP_UP;
+    if (out->ly >  48) b |= GP_DOWN;
+    out->buttons = b;
+    return 0;
+}
+
+int gamepad_decode_hid(const u8 *rep, u32 len, struct gamepad_state *out)
+{
+    u16 b = 0;
+    s32 lx, ly;
+    if (!rep || !out || len < 6u) {
+        return -1;
+    }
+    /* Standard 8-byte generic USB HID gamepad (DragonRise / SNES / DualShock) */
+    lx = (s32)rep[0] - 128;
+    ly = (s32)rep[1] - 128;
+    if (lx < -40) b |= GP_LEFT;
+    if (lx >  40) b |= GP_RIGHT;
+    if (ly < -40) b |= GP_UP;
+    if (ly >  40) b |= GP_DOWN;
+    if (rep[5] & 0x10u) b |= GP_Y;
+    if (rep[5] & 0x20u) b |= GP_A;
+    if (rep[5] & 0x40u) b |= GP_B;
+    if (rep[5] & 0x80u) b |= GP_X;
+    if (len >= 7u) {
+        if (rep[6] & 0x01u) b |= GP_L;
+        if (rep[6] & 0x02u) b |= GP_R;
+        if (rep[6] & 0x10u) b |= GP_SELECT;
+        if (rep[6] & 0x20u) b |= GP_START;
+    }
+    out->connected = 1;
+    out->lx = (s8)lx;
+    out->ly = (s8)ly;
+    out->buttons = b;
+    return 0;
+}
+
 /* ------------------------------------ HID Report Descriptor Touch Parser -- */
 u32 hid_extract_bits(const u8 *buf, u32 buf_len, u16 bit_off, u16 bit_len)
 {
@@ -467,6 +532,7 @@ static struct touch_state g_touch;
 static u16 g_mouse_x = 640, g_mouse_y = 360;
 static u8 g_mouse_btns;
 static int g_mouse_active;
+static struct gamepad_state g_gp;
 
 int input_init(void)
 {
@@ -632,6 +698,20 @@ void input_get_mouse_state(u16 *x, u16 *y, u8 *buttons, int *active)
     if (y) *y = g_mouse_y;
     if (buttons) *buttons = g_mouse_btns;
     if (active) *active = g_mouse_active;
+}
+
+void input_report_gamepad(const struct gamepad_state *gp)
+{
+    if (gp) {
+        g_gp = *gp;
+    }
+}
+
+void input_get_gamepad(struct gamepad_state *out)
+{
+    if (out) {
+        *out = g_gp;
+    }
 }
 
 void input_inject_console(void)

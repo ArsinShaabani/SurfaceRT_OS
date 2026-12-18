@@ -109,6 +109,32 @@ void touch_get_debug_info(char *buf, u32 cap);
 void input_report_mouse_rel(s8 dx, s8 dy, u8 buttons);
 void input_get_mouse_state(u16 *x, u16 *y, u8 *buttons, int *active);
 
+/* Unified Console Gamepad (USB Xbox 360 / XInput + Generic USB HID) */
+#define GP_UP      (1u << 0)
+#define GP_DOWN    (1u << 1)
+#define GP_LEFT    (1u << 2)
+#define GP_RIGHT   (1u << 3)
+#define GP_A       (1u << 4)
+#define GP_B       (1u << 5)
+#define GP_X       (1u << 6)
+#define GP_Y       (1u << 7)
+#define GP_L       (1u << 8)
+#define GP_R       (1u << 9)
+#define GP_START   (1u << 10)
+#define GP_SELECT  (1u << 11)
+
+struct gamepad_state {
+    int connected;
+    u16 buttons;
+    s8 lx, ly;
+    s8 rx, ry;
+};
+
+int gamepad_decode_xinput(const u8 *rep, u32 len, struct gamepad_state *out);
+int gamepad_decode_hid(const u8 *rep, u32 len, struct gamepad_state *out);
+void input_report_gamepad(const struct gamepad_state *gp);
+void input_get_gamepad(struct gamepad_state *out);
+
 #define TOUCH_CAL_MAGIC 0x5443414Cu
 
 void touch_cal_default(struct touch_cal *c);

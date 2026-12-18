@@ -41,6 +41,8 @@ void fb_hline(u32 x, u32 y, u32 w, u32 argb);
 int fb_blit(u32 x, u32 y, u32 w, u32 h, const void *pixels, u32 stride);
 int fb_blit_raw(u32 x, u32 y, u32 w, u32 h, const void *pixels, u32 stride,
                 u32 format);
+int fb_blit_scaled(u32 dst_x, u32 dst_y, u32 src_w, u32 src_h, u32 scale,
+                   const u32 *pixels, int scanlines);
 void fb_flush(void);
 void fb_draw_text(u32 x, u32 y, const char *text, u32 fg, u32 bg, u32 scale);
 void fb_draw_box(u32 x, u32 y, u32 w, u32 h, u32 border, u32 fill);

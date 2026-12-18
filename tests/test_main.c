@@ -21,6 +21,7 @@
 #include <srtos/usb.h>
 #include <srtos/app.h>
 #include <srtos/ota.h>
+#include <srtos/audio.h>
 #include "../boot/elfload.h"
 #include "../boot/efi.h"
 
@@ -986,6 +987,33 @@ static void test_v2_all_in_one_suite(void)
         CHECK(app_active() == 0);
         CHECK_EQ(app_unregister("t1"), 0);
         CHECK_EQ(app_count(), 1);
+    }
+
+    /* 6. Console Gamepad (Xbox 360 XInput + Generic HID) & Audio PCM Synth */
+    {
+        struct gamepad_state gp;
+        u8 xrep[20];
+        u8 hrep[8];
+        s16 pcm[64];
+        memset(xrep, 0, sizeof(xrep));
+        xrep[0] = 0x00; xrep[1] = 0x14;
+        xrep[2] = 0x01 | 0x10; /* UP + START */
+        xrep[3] = 0x10 | 0x40; /* A + X */
+        CHECK_EQ(gamepad_decode_xinput(xrep, sizeof(xrep), &gp), 0);
+        CHECK(gp.connected == 1);
+        CHECK((gp.buttons & (GP_UP | GP_START | GP_A | GP_X)) ==
+              (GP_UP | GP_START | GP_A | GP_X));
+
+        memset(hrep, 0, sizeof(hrep));
+        hrep[0] = 240; /* RIGHT */
+        hrep[1] = 128; /* center Y */
+        hrep[5] = 0x20; /* A */
+        CHECK_EQ(gamepad_decode_hid(hrep, sizeof(hrep), &gp), 0);
+        CHECK((gp.buttons & (GP_RIGHT | GP_A)) == (GP_RIGHT | GP_A));
+
+        memset(pcm, 0, sizeof(pcm));
+        audio_synth_tone(pcm, 64, 440, 22050, AUDIO_WAVE_SQUARE, 80);
+        CHECK(pcm[0] != 0);
     }
 }
 

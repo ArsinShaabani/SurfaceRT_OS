@@ -57,6 +57,9 @@ static u8 g_kbd_toggle;
 static int g_mouse_addr = -1;
 static int g_mouse_ep, g_mouse_mps, g_mouse_iface;
 static u8 g_mouse_toggle;
+static int g_pad_addr = -1;
+static int g_pad_ep, g_pad_mps, g_pad_is_xinput;
+static u8 g_pad_toggle;
 static struct usb_net_info g_net_info;
 static int g_dev0_mps = 8;
 static char g_usb_status[96] = "not probed";
@@ -367,6 +370,15 @@ static int usb_scan_configuration(int addr, int mps, const u8 *cfg, u32 len)
         } else if (dtype == 5 && pos + 7 <= len) {
             const struct usb_ep_desc *ep = (const struct usb_ep_desc *)(cfg + pos);
             if ((ep->attributes & 0x03) == 3 && (ep->address & 0x80u) &&
+                cls == 0xFF && sub == 0x5D && proto == 0x01 && g_pad_addr < 0) {
+                g_pad_addr = addr;
+                g_pad_ep = ep->address & 0x0Fu;
+                g_pad_mps = ep->max_packet ? ep->max_packet : 32;
+                g_pad_is_xinput = 1;
+                g_pad_toggle = 0;
+                pr_info("usb: XBOX 360 / XInput Gamepad ep 0x%02x (%u B)\n",
+                        ep->address, ep->max_packet);
+            } else if ((ep->attributes & 0x03) == 3 && (ep->address & 0x80u) &&
                 cls == 3 && iface >= 0) {
                 if (proto == 2 && g_mouse_addr < 0) {
                     g_mouse_addr = addr;
@@ -376,13 +388,21 @@ static int usb_scan_configuration(int addr, int mps, const u8 *cfg, u32 len)
                     g_mouse_toggle = 0;
                     pr_info("usb: HID MOUSE iface %d ep 0x%02x (%u B)\n",
                             iface, ep->address, ep->max_packet);
-                } else if (g_kbd_addr < 0 && proto != 2) {
+                } else if (proto == 1 && g_kbd_addr < 0) {
                     g_kbd_addr = addr;
                     g_kbd_ep = ep->address & 0x0Fu;
                     g_kbd_mps = ep->max_packet ? ep->max_packet : 8;
                     g_kbd_iface = iface;
                     g_kbd_toggle = 0;
                     pr_info("usb: HID KEYBOARD iface %d ep 0x%02x (%u B)\n",
+                            iface, ep->address, ep->max_packet);
+                } else if (proto == 0 && g_pad_addr < 0) {
+                    g_pad_addr = addr;
+                    g_pad_ep = ep->address & 0x0Fu;
+                    g_pad_mps = ep->max_packet ? ep->max_packet : 8;
+                    g_pad_is_xinput = 0;
+                    g_pad_toggle = 0;
+                    pr_info("usb: HID GAMEPAD iface %d ep 0x%02x (%u B)\n",
                             iface, ep->address, ep->max_packet);
                 }
                 (void)mps;
@@ -426,6 +446,7 @@ static int usb_enumerate_port(int port)
 
     g_kbd_addr = -1;
     g_mouse_addr = -1;
+    g_pad_addr = -1;
     usb_port_power(port);
     if (!(usb_rd(EHCI_PORTSC(port)) & EHCI_PORTSC_CONN)) {
         return -1;
@@ -475,10 +496,11 @@ static int usb_enumerate_port(int port)
         (void)usb_control(1, mps, 0x21, 10, 0, (u16)g_mouse_iface, 0, 0);
     }
     snprintf(g_usb_status, sizeof(g_usb_status),
-             "%04x:%04x %s %s%s", dev.vendor, dev.product,
+             "%04x:%04x %s %s%s%s", dev.vendor, dev.product,
              g_port_speed == 2u ? "HS" : (g_port_speed == 1u ? "LS" : "FS"),
              g_kbd_addr > 0 ? "KBD " : "",
-             g_mouse_addr > 0 ? "MOUSE" : (g_kbd_addr > 0 ? "" : "DEV"));
+             g_mouse_addr > 0 ? "MOUSE " : "",
+             g_pad_addr > 0 ? (g_pad_is_xinput ? "XBOX-PAD" : "HID-PAD") : "");
     return 0;
 }
 
@@ -575,7 +597,24 @@ static void usb_kbd_thread(void *arg)
                 input_report_mouse_rel((s8)mrep[1], (s8)mrep[2], mrep[0] & 0x07u);
             }
         }
-        msleep(12);
+        if (g_pad_addr > 0) {
+            u8 prep[32];
+            int n;
+            struct gamepad_state gp;
+            memset(prep, 0, sizeof(prep));
+            memset(&gp, 0, sizeof(gp));
+            n = usb_intr_in(g_pad_addr, g_pad_ep, g_pad_mps, prep,
+                            g_pad_is_xinput ? 20u : 8u, &g_pad_toggle);
+            if (n > 0) {
+                int ok = g_pad_is_xinput
+                         ? gamepad_decode_xinput(prep, (u32)n, &gp)
+                         : gamepad_decode_hid(prep, (u32)n, &gp);
+                if (ok == 0) {
+                    input_report_gamepad(&gp);
+                }
+            }
+        }
+        msleep(10);
     }
 }
 
@@ -588,7 +627,7 @@ static int usb_hotplug_enumerate(void)
     if (usb_enumerate_port(0) != 0) {
         return -1;
     }
-    if (g_kbd_addr > 0 || g_mouse_addr > 0) {
+    if (g_kbd_addr > 0 || g_mouse_addr > 0 || g_pad_addr > 0) {
         static int g_kbd_spawned;
         if (!g_kbd_spawned) {
             g_kbd_spawned = 1;
@@ -618,9 +657,13 @@ static void usb_poll_thread(void *arg)
                 mdelay(50);
                 (void)usb_hotplug_enumerate();
             } else if (!now_conn && was_conn) {
+                struct gamepad_state empty;
+                memset(&empty, 0, sizeof(empty));
+                input_report_gamepad(&empty);
                 pr_info("usb: device disconnected\n");
                 g_kbd_addr = -1;
                 g_mouse_addr = -1;
+                g_pad_addr = -1;
             }
             was_conn = now_conn;
         }
@@ -724,7 +767,7 @@ void usb_start_threads(void)
         return;
     }
     g_started = 1;
-    if (g_kbd_addr > 0 || g_mouse_addr > 0) {
+    if (g_kbd_addr > 0 || g_mouse_addr > 0 || g_pad_addr > 0) {
         thread_create("usbhid", usb_kbd_thread, 0, 4096);
     }
     thread_create("usbpoll", usb_poll_thread, 0, 4096);

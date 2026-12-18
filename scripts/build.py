@@ -442,6 +442,7 @@ def build_tests(build, verbose, host_cc=None, run_tests=True):
                ROOT / "kernel" / "drivers" / "input" / "input.c",
                ROOT / "kernel" / "drivers" / "net" / "wlan_88w8797.c",
                ROOT / "kernel" / "drivers" / "net" / "usb_net.c",
+               ROOT / "kernel" / "drivers" / "audio" / "audio_tegra.c",
                ROOT / "kernel" / "net" / "net.c",
                ROOT / "kernel" / "services" / "app_mgr.c",
                ROOT / "kernel" / "services" / "app_retro.c",
