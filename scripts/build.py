@@ -447,6 +447,8 @@ def build_tests(build, verbose, host_cc=None, run_tests=True):
                ROOT / "kernel" / "services" / "app_mgr.c",
                ROOT / "kernel" / "services" / "app_retro.c",
                ROOT / "kernel" / "services" / "nes_core.c",
+               ROOT / "kernel" / "services" / "gb_core.c",
+               ROOT / "kernel" / "services" / "romdrop.c",
                ROOT / "kernel" / "services" / "diskmgr.c",
                ROOT / "kernel" / "services" / "ota_svc.c",
                ROOT / "boot" / "elfload.c"]

@@ -149,8 +149,10 @@ void platform_post_mount_init(void)
     (void)audio_init();
     usb_start_threads();
     touch_start_thread();
+    pr_info("platform: post-mount threads ready, probing wlan/usbnet...\n");
     (void)wlan_init();
     (void)usb_net_init();
+    pr_info("platform: post-mount init complete\n");
 }
 
 void platform_dump(void)

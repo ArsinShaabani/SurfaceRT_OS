@@ -562,19 +562,20 @@ static void compute_tile_rect(int idx, u32 *x, u32 *y, u32 *tw, u32 *th)
 {
     u32 w = fb_width(), h = fb_height();
     u32 cols = 4;
-    u32 gap = 16;
-    u32 margin = 28;
-    u32 rows = (app_count() > 8) ? 3u : 2u;
+    u32 gap = 14;
+    u32 margin = 26;
+    int cnt = app_count();
+    u32 rows = (cnt > 12) ? 4u : (cnt > 8) ? 3u : 2u;
     u32 tile_w = (w > margin * 2 + gap * (cols - 1))
                  ? (w - margin * 2 - gap * (cols - 1)) / cols : 160;
-    u32 avail_h = (h > 200) ? (h - 178u) : 320u;
+    u32 avail_h = (h > 200) ? (h - 172u) : 320u;
     u32 tile_h = (avail_h - gap * (rows - 1u)) / rows;
-    if (tile_h > 180u) tile_h = 180u;
-    if (tile_h < 100u) tile_h = 100u;
+    if (tile_h > 175u) tile_h = 175u;
+    if (tile_h < 92u) tile_h = 92u;
     *tw = tile_w;
     *th = tile_h;
     *x = margin + (u32)(idx % (int)cols) * (tile_w + gap);
-    *y = 86u + (u32)(idx / (int)cols) * (tile_h + gap);
+    *y = 84u + (u32)(idx / (int)cols) * (tile_h + gap);
 }
 
 static void draw_home_launcher(void)
@@ -602,9 +603,9 @@ static void draw_home_launcher(void)
     fb_fill_gradient_v(0, 0, w, 68, th->bar_top, th->bar_bot);
     fb_fill_rect(0, 68, w, 3, th->accent);
 
-    fb_draw_text(28, 12, "SurfaceRT_OS v2.1", 0x00FFFFFF, 0, 3);
-    snprintf(bar, sizeof(bar), "%s | %s | %d Modular Apps | IP %s",
-             SRTOS_BOARD_NAME, SRTOS_SOC_NAME, cnt, ip);
+    fb_draw_text(28, 12, "SurfaceRT_OS v4.0 Ultimate", 0x00FFFFFF, 0, 3);
+    snprintf(bar, sizeof(bar), "%s | %s (%d/4 Cores) | %d Apps | IP %s",
+             SRTOS_BOARD_NAME, SRTOS_SOC_NAME, tegra_smp_online_count(), cnt, ip);
     fb_draw_text(28, 44, bar, 0x00A8C8E4, 0, 1);
 
     /* Right status pills + 1-tap Theme button */
@@ -626,8 +627,8 @@ static void draw_home_launcher(void)
         fb_draw_text(w - 142, 28, bar, 0x00FFFFFF, 0, 1);
     }
 
-    /* Graphical Rounded Gradient App Cards with Vector Icons */
-    for (i = 0; i < cnt && i < 12; i++) {
+    /* Graphical Rounded Gradient App Cards with Vector Icons (up to 16 = 4x4) */
+    for (i = 0; i < cnt && i < 16; i++) {
         const struct srt_app *a = app_at(i);
         u32 tx, ty, tw, tile_h;
         u32 border;
@@ -661,14 +662,23 @@ static void draw_home_launcher(void)
         fb_draw_text(24, dy + 10, "BRIGHTNESS", 0x0098B8D4, 0, 1);
         fb_draw_bar(24, dy + 26, 220, 22, fb_get_backlight(), th->accent, 0x000A121E);
 
-        fb_draw_round_card(268, dy + 12, 148, 38, 10, 0x0000D2FF, th->card_top, th->card_bot);
-        fb_draw_text(286, dy + 24, "CALIBRATE", 0x00FFFFFF, 0, 1);
+        fb_draw_round_card(260, dy + 12, 124, 38, 10, 0x003B82F6, th->card_top, th->card_bot);
+        fb_draw_text(282, dy + 24, "WINSUITE", 0x00FFFFFF, 0, 1);
 
-        fb_draw_round_card(428, dy + 12, 136, 38, 10, 0x002ECC71, th->card_top, th->card_bot);
-        fb_draw_text(452, dy + 24, "WI-FI OTA", 0x00FFFFFF, 0, 1);
+        fb_draw_round_card(394, dy + 12, 124, 38, 10, 0x0010B981, th->card_top, th->card_bot);
+        fb_draw_text(416, dy + 24, "RETROEMU", 0x00FFFFFF, 0, 1);
 
-        fb_draw_round_card(576, dy + 12, 136, 38, 10, 0x001ABC9C, th->card_top, th->card_bot);
-        fb_draw_text(602, dy + 24, "CONSOLE", 0x00FFFFFF, 0, 1);
+        fb_draw_round_card(528, dy + 12, 118, 38, 10, 0x00EC4899, th->card_top, th->card_bot);
+        fb_draw_text(554, dy + 24, "STUDIO", 0x00FFFFFF, 0, 1);
+
+        fb_draw_round_card(656, dy + 12, 132, 38, 10, 0x0000D2FF, th->card_top, th->card_bot);
+        fb_draw_text(676, dy + 24, "CALIBRATE", 0x00FFFFFF, 0, 1);
+
+        fb_draw_round_card(798, dy + 12, 124, 38, 10, 0x002ECC71, th->card_top, th->card_bot);
+        fb_draw_text(820, dy + 24, "WI-FI OTA", 0x00FFFFFF, 0, 1);
+
+        fb_draw_round_card(932, dy + 12, 120, 38, 10, 0x001ABC9C, th->card_top, th->card_bot);
+        fb_draw_text(958, dy + 24, "CONSOLE", 0x00FFFFFF, 0, 1);
 
         if (w > 860) {
             fb_draw_round_card(w - 156, dy + 12, 136, 38, 10, 0x00E74C3C, 0x00341414, 0x00200C0C);
@@ -718,8 +728,10 @@ void ui_menu_thread(void *arg)
     app_touchcal_register();
     app_paint_register();
     app_calc_register();
+    app_studio_register();
     app_wifi_register();
     app_system_register();
+    romdrop_init();
 
     /* Load persisted 4-point touch calibration if present on /srtos/touchcal.cfg */
     (void)touch_load_cal();
@@ -822,12 +834,18 @@ void ui_menu_thread(void *arg)
                         g_theme_idx = (g_theme_idx + 1) & 3;
                         app_request_redraw();
                     } else if (dy && ev.y >= dy) {
-                        /* Bottom Graphical Dock actions */
-                        if (ui_hit_rect(ev.x, ev.y, 268, dy + 12, 148, 38)) {
+                        /* Bottom Windows-11 Style Live Taskbar */
+                        if (ui_hit_rect(ev.x, ev.y, 260, dy + 12, 124, 38)) {
+                            app_launch("files");
+                        } else if (ui_hit_rect(ev.x, ev.y, 394, dy + 12, 124, 38)) {
+                            app_launch("emu");
+                        } else if (ui_hit_rect(ev.x, ev.y, 528, dy + 12, 118, 38)) {
+                            app_launch("studio");
+                        } else if (ui_hit_rect(ev.x, ev.y, 656, dy + 12, 132, 38)) {
                             app_launch("touchcal");
-                        } else if (ui_hit_rect(ev.x, ev.y, 428, dy + 12, 136, 38)) {
+                        } else if (ui_hit_rect(ev.x, ev.y, 798, dy + 12, 124, 38)) {
                             app_launch("ota");
-                        } else if (ui_hit_rect(ev.x, ev.y, 576, dy + 12, 136, 38)) {
+                        } else if (ui_hit_rect(ev.x, ev.y, 932, dy + 12, 120, 38)) {
                             g_menu_open = 0;
                             fb_console_set_enabled(1);
                             fb_console_clear();
@@ -837,7 +855,7 @@ void ui_menu_thread(void *arg)
                         }
                     } else {
                         int i, cnt = app_count();
-                        for (i = 0; i < cnt && i < 12; i++) {
+                        for (i = 0; i < cnt && i < 16; i++) {
                             u32 tx, ty, tw, tile_h;
                             compute_tile_rect(i, &tx, &ty, &tw, &tile_h);
                             if (ui_hit_rect(ev.x, ev.y, tx, ty, tw, tile_h)) {

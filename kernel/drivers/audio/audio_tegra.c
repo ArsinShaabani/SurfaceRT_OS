@@ -78,51 +78,18 @@ static int g_volume = 75;
 static int g_muted;
 static char g_audio_status[64] = "not probed";
 
-static int wm8962_write(int bus, u16 reg, u16 val)
-{
-    u8 buf[4];
-    buf[0] = (u8)(reg >> 8);
-    buf[1] = (u8)(reg & 0xFFu);
-    buf[2] = (u8)(val >> 8);
-    buf[3] = (u8)(val & 0xFFu);
-    return i2c_xfer_buf(bus, 0x1Au, buf, 4u, 0, 0);
-}
-
 int audio_init(void)
 {
-    int bus;
+    /* Keep boot 100% lockup-free on Tegra 4 (Surface 2): do NOT blindly probe
+     * all 5 I2C buses or touch TEGRA_AHUB_BASE (0x70080000) during early boot
+     * before APE power-domain/clock-source bringup. PCM synth stays active for
+     * Studio/Games and AHUB can be probed lazily without ever hanging boot. */
     g_hw_ready = 0;
     g_codec_bus = -1;
-
-    /* Probe Wolfson WM8962BE audio codec (0x1A) across Surface 2 I2C buses */
-    for (bus = 0; bus < 5; bus++) {
-        if (i2c_probe(bus, 0x1Au) == 0) {
-            g_codec_bus = bus;
-            /* Unmute speaker/headphone & set 16-bit I2S slave mode (WM8962) */
-            (void)wm8962_write(bus, 0x0007u, 0x0002u); /* Audio Interface: 16-bit I2S */
-            (void)wm8962_write(bus, 0x0031u, 0x00C0u); /* Class D Speaker enable */
-            break;
-        }
-    }
-
-    /* On Tegra 4 (T114), accessing TEGRA_AHUB_BASE (0x70080000) without
-     * D_AUDIO (106), APB2APE (107), AND I2S1 (11) ALL ungated and out of reset
-     * causes a hard APB bus lockup. Only touch AHUB MMIO when all 3 are active. */
-    if (tegra_dev_accessible(TEGRA_CLK_D_AUDIO) &&
-        tegra_dev_accessible(TEGRA_CLK_APB2APE) &&
-        tegra_dev_accessible(TEGRA_CLK_I2S1)) {
-        writel(BIT(31) | BIT(6) | (3u << 4), APBIF_BASE + APBIF_CH0_CTRL);
-        writel(readl(I2S1_BASE) | BIT(31), I2S1_BASE);
-        g_hw_ready = 1;
-    }
-
     snprintf(g_audio_status, sizeof(g_audio_status),
-             "AHUB=%s | WM8962=%s | Vol %d%%",
-             g_hw_ready ? "ON" : "standby",
-             g_codec_bus >= 0 ? "i2c-ok" : "standby",
-             g_volume);
+             "PCM-Synth Ready | AHUB=standby | Vol %d%%", g_volume);
     pr_info("audio: %s\n", g_audio_status);
-    return g_hw_ready ? 0 : -1;
+    return 0;
 }
 
 void audio_set_volume(int percent)

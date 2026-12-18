@@ -216,7 +216,8 @@ static void fe_activate(int idx)
         app_request_redraw();
         return;
     }
-    if (has_ext_ci(full, ".nes") || has_ext_ci(full, ".rom") ||
+    if (has_ext_ci(full, ".nes") || has_ext_ci(full, ".gb") ||
+        has_ext_ci(full, ".gbc") || has_ext_ci(full, ".rom") ||
         has_ext_ci(full, ".smd") || has_ext_ci(full, ".md") ||
         has_ext_ci(full, ".gen")) {
         if (app_emu_load_rom_file(full) == 0) return;
@@ -479,6 +480,8 @@ static void draw_tab_explorer(u32 cx, u32 cw)
         const char *tag = (g_entries[i].type == VFS_DIR) ? "[DIR]"
                           : has_ext_ci(g_entries[i].name, ".svc") ? "[SVC]"
                           : (has_ext_ci(g_entries[i].name, ".nes") ||
+                             has_ext_ci(g_entries[i].name, ".gb")  ||
+                             has_ext_ci(g_entries[i].name, ".gbc") ||
                              has_ext_ci(g_entries[i].name, ".rom") ||
                              has_ext_ci(g_entries[i].name, ".smd") ||
                              has_ext_ci(g_entries[i].name, ".md")  ||

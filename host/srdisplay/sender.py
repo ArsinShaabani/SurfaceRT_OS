@@ -110,6 +110,22 @@ class Win32Controller:
             self._combo([0x12, 0x09])  # Alt+Tab
         elif aid == 12:
             self.user32.LockWorkStation()
+        elif aid == 13:
+            self._combo([0x11, 0x5A])  # Ctrl+Z (Undo)
+        elif aid == 14:
+            self._combo([0x11, 0x59])  # Ctrl+Y (Redo)
+        elif aid == 15:
+            self._combo([0x11, 0xBB])  # Ctrl++ (Zoom In)
+        elif aid == 16:
+            self._combo([0x11, 0xBD])  # Ctrl+- (Zoom Out)
+        elif aid == 17:
+            self._tap_vk(0xDD)         # ] (Brush Size +)
+        elif aid == 18:
+            self._tap_vk(0xDB)         # [ (Brush Size -)
+        elif aid == 19:
+            self._tap_vk(0x45)         # E (Eraser)
+        elif aid == 20:
+            self._combo([0x11, 0x43])  # Ctrl+C (Copy / Clipboard)
 
 
 def sample_host_telemetry():

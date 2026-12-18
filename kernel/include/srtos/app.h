@@ -9,7 +9,7 @@
 
 #include <srtos/types.h>
 
-#define SRT_APP_MAX 16
+#define SRT_APP_MAX 20
 
 struct srt_app {
     const char *id;
@@ -55,8 +55,15 @@ void app_ota_register(void);
 void app_touchcal_register(void);
 void app_paint_register(void);
 void app_calc_register(void);
+void app_studio_register(void);
 void app_wifi_register(void);
 void app_system_register(void);
+
+/* Wireless ROM Drop service (UDP port 47780) & Tegra 4 SMP status */
+void romdrop_init(void);
+void romdrop_status_str(char *buf, size_t cap);
+void tegra_smp_status_str(char *buf, size_t cap);
+int tegra_smp_online_count(void);
 
 /* Cross-app helpers: launch ROMs directly from File Explorer & Disk Manager actions */
 int app_retro_load_rom_file(const char *vfs_path);

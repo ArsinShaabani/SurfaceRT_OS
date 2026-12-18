@@ -350,6 +350,9 @@ def test_images():
         demo_nes = rd.read("/ROMS/DEMO.NES")
         check(demo_nes[:4] == b"NES\x1a" and len(demo_nes) == 16 + 16384 + 8192,
               "ESP bundles playable /ROMS/DEMO.NES iNES 1.0 cartridge")
+        demo_gb = rd.read("/ROMS/DEMO.GB")
+        check(len(demo_gb) == 32768 and demo_gb[0x104:0x108] == b"\xCE\xED\x66\x66",
+              "ESP bundles playable /ROMS/DEMO.GB Game Boy cartridge")
         with open(os.path.join(tmp, "srtos-usb.img"), "rb") as f:
             usb_bytes = f.read()
         check(usb_bytes[450] == 0xEE, "USB image has a protective MBR")

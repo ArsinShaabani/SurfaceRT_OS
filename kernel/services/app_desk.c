@@ -15,6 +15,7 @@
 #include <srtos/string.h>
 
 int disp_send_deck_action(u16 action_id, const char *label);
+int disp_send_touch_event(u16 x, u16 y, int pressed, u8 gesture);
 int disp_get_host_telemetry(struct srdp_host_telemetry *out, u32 *age_ms);
 int thermal_read_mc(int *board_c, int *cpu_c);
 u32 tegra_rtc_read(void);
@@ -41,27 +42,40 @@ static const struct deck_pad g_pads[12] = {
     { 12, "LOCK PC",    "Win + L",   0x00D35400 },
 };
 
-static int g_tab; /* 0 = Stream Deck, 1 = Smart Desk Hub */
+static const struct deck_pad g_wacom_keys[8] = {
+    { 13, "UNDO",    "Ctrl+Z", 0x0038BDF8 },
+    { 14, "REDO",    "Ctrl+Y", 0x0060A5FA },
+    { 15, "ZOOM +",  "Ctrl++", 0x0010B981 },
+    { 16, "ZOOM -",  "Ctrl+-", 0x0014B8A6 },
+    { 17, "BRUSH +", "] Key",  0x00F59E0B },
+    { 18, "BRUSH -", "[ Key",  0x00EAB308 },
+    { 19, "ERASER",  "E Key",  0x00EC4899 },
+    { 20, "COPY",    "Ctrl+C", 0x00A855F7 },
+};
+
+static int g_tab; /* 0 = Stream Deck, 1 = PC SensorPanel HUD, 2 = Wacom Pen Tablet */
 static int g_last_pad = -1;
-static char g_feedback[64] = "Tap any pad to send command to PC";
+static int g_pen_down = 0;
+static u16 g_pen_lx = 0, g_pen_ly = 0;
+static char g_feedback[64] = "Tap any pad or switch to SensorPanel / Wacom Pen Tablet";
 static u32 g_last_refresh;
 
 static void desk_enter(void)
 {
     g_last_refresh = (u32)clock_uptime_ms();
+    g_pen_down = 0;
 }
 
 static void desk_draw_tabs(void)
 {
-    fb_draw_box(32, 80, 220, 42,
-                g_tab == 0 ? 0x0060E0FF : 0x002A3D54,
-                g_tab == 0 ? 0x001A3B5C : 0x00101A26);
-    fb_draw_text(52, 93, "STREAM DECK", 0x00FFFFFF, 0, 2);
-
-    fb_draw_box(264, 80, 240, 42,
-                g_tab == 1 ? 0x0060E0FF : 0x002A3D54,
-                g_tab == 1 ? 0x001A3B5C : 0x00101A26);
-    fb_draw_text(284, 93, "SMART DESK HUB", 0x00FFFFFF, 0, 2);
+    static const char *tn[3] = { "1. STREAM DECK", "2. SENSORPANEL HUD", "3. WACOM PEN PAD" };
+    for (int i = 0; i < 3; i++) {
+        u32 tx = 32u + (u32)i * 252u;
+        fb_draw_box(tx, 80, 240, 42,
+                    g_tab == i ? 0x0060E0FF : 0x002A3D54,
+                    g_tab == i ? 0x001A3B5C : 0x00101A26);
+        fb_draw_text(tx + 14, 93, tn[i], 0x00FFFFFF, 0, 2);
+    }
 }
 
 static void desk_draw(void)
@@ -88,8 +102,27 @@ static void desk_draw(void)
             fb_draw_text(px + 16, py + 28, g_pads[i].label, 0x00FFFFFF, 0, 2);
             fb_draw_text(px + 16, py + 58, g_pads[i].sub, 0x00B8CCE0, 0, 1);
         }
+    } else if (g_tab == 2) {
+        /* Wacom / Graphic Pen Tablet Mode + Express Keys */
+        u32 sx = 32, sy = 140;
+        for (int i = 0; i < 8; i++) {
+            u32 by = sy + (u32)i * 62u;
+            fb_draw_round_card(sx, by, 180, 52, 10, g_wacom_keys[i].color, 0x00162236, 0x000E1624);
+            fb_draw_text(sx + 14, by + 10, g_wacom_keys[i].label, 0x00FFFFFF, 0, 2);
+            fb_draw_text(sx + 14, by + 32, g_wacom_keys[i].sub, 0x0094A3B8, 0, 1);
+        }
+        /* Active Pen Drawing / Trackpad Canvas */
+        u32 cx = 232, cw = (w > 264) ? (w - 264) : 400;
+        u32 ch = (h > 210) ? (h - 200) : 300;
+        fb_draw_round_card(cx, sy, cw, ch, 16, 0x0038BDF8, 0x000B111E, 0x00070B14);
+        fb_draw_text(cx + 24, sy + 20,
+                     "WACOM PEN TABLET & WIRELESS TRACKPAD CANVAS (Touch/Drag -> Windows PC)",
+                     0x0038BDF8, 0, 2);
+        fb_draw_text(cx + 24, sy + 48,
+                     "Tip: Run 'py host/srdisplay/sender.py --host <ip> --touch-control' on PC",
+                     0x0064748B, 0, 1);
     } else {
-        /* Smart Desk Hub: Clock + Surface 2 + Live PC Telemetry */
+        /* Smart Desk Hub: Clock + Surface 2 + Live PC SensorPanel Telemetry */
         char line[128];
         u32 sec = tegra_rtc_read();
         u32 hh = (sec / 3600u) % 24u;
@@ -152,11 +185,41 @@ static void desk_touch(u16 x, u16 y, int pressed, u8 gesture)
         app_return_home();
         return;
     }
-    if (!pressed && ui_hit_rect(x, y, 32, 80, 220, 42)) {
-        g_tab = 0; app_request_redraw(); return;
+    for (int ti = 0; ti < 3; ti++) {
+        if (!pressed && ui_hit_rect(x, y, 32u + (u32)ti * 252u, 80, 240, 42)) {
+            g_tab = ti; g_pen_down = 0; app_request_redraw(); return;
+        }
     }
-    if (!pressed && ui_hit_rect(x, y, 264, 80, 240, 42)) {
-        g_tab = 1; app_request_redraw(); return;
+
+    if (g_tab == 2) {
+        /* Wacom Express Keys */
+        if (!pressed && x >= 32 && x <= 212 && y >= 140) {
+            int ki = (int)((y - 140) / 62);
+            if (ki >= 0 && ki < 8) {
+                (void)disp_send_deck_action(g_wacom_keys[ki].id, g_wacom_keys[ki].label);
+                snprintf(g_feedback, sizeof(g_feedback), "Wacom Key: %s (%s)",
+                         g_wacom_keys[ki].label, g_wacom_keys[ki].sub);
+                app_request_redraw();
+                return;
+            }
+        }
+        /* Active Pen Canvas -> stream live strokes to Windows + local ink preview */
+        if (x >= 232 && y >= 140) {
+            u32 cw = (w > 264) ? (w - 264) : 400;
+            u32 ch = (h > 210) ? (h - 200) : 300;
+            u16 nx = (u16)(((u32)(x - 232) * w) / (cw ? cw : 1u));
+            u16 ny = (u16)(((u32)(y - 140) * h) / (ch ? ch : 1u));
+            (void)disp_send_touch_event(nx, ny, pressed, gesture);
+            if (pressed) {
+                if (g_pen_down) fb_draw_thick_line((int)g_pen_lx, (int)g_pen_ly, (int)x, (int)y, 2, 0x0038BDF8);
+                else fb_fill_circle((int)x, (int)y, 3, 0x0038BDF8);
+                g_pen_lx = x; g_pen_ly = y; g_pen_down = 1;
+            } else {
+                g_pen_down = 0;
+            }
+            return;
+        }
+        return;
     }
 
     if (g_tab == 0 && !pressed) {
@@ -198,7 +261,7 @@ static void desk_tick(u32 now_ms)
 static void desk_button(u8 hw_btn)
 {
     if (hw_btn == HW_BTN_VOL_UP || hw_btn == HW_BTN_VOL_DOWN) {
-        g_tab = !g_tab;
+        g_tab = (g_tab + 1) % 3;
         app_request_redraw();
     } else if (hw_btn == HW_BTN_WINDOWS) {
         app_return_home();
@@ -207,8 +270,8 @@ static void desk_button(u8 hw_btn)
 
 static const struct srt_app g_app_desk = {
     .id = "desk",
-    .title = "Stream Deck & Desk Hub",
-    .subtitle = "12 PC Macro Pads + Live Clock",
+    .title = "Deck, HUD & Wacom",
+    .subtitle = "Macros, PC HUD & Pen Tablet",
     .badge = "DECK",
     .accent = 0x00E67E22,
     .on_enter = desk_enter,

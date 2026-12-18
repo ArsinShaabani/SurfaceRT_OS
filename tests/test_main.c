@@ -23,7 +23,10 @@
 #include <srtos/ota.h>
 #include <srtos/audio.h>
 #include <srtos/nes.h>
+#include <srtos/gb.h>
 #include <srtos/diskmgr.h>
+
+extern u32 wol_build_magic_packet(const u8 mac[6], u8 out[102]);
 #include "../boot/elfload.h"
 #include "../boot/efi.h"
 
@@ -1120,6 +1123,50 @@ static void test_v2_all_in_one_suite(void)
         CHECK_EQ(dl.scheme, DISK_SCHEME_MBR);
         CHECK_EQ(dl.part_count, 1u);
         CHECK_EQ(dl.parts[0].size_mib, 64u);
+    }
+
+    /* 9. Game Boy LR35902 CPU + PPU + Joypad + Wake-on-LAN Magic Packet */
+    {
+        static u8 gbrom[32768];
+        static struct gb_sys gb;
+        static const u8 nintendo_logo[8] = {
+            0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B
+        };
+        u8 wol[102];
+        const u8 mac[6] = { 0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33 };
+
+        memset(gbrom, 0, sizeof(gbrom));
+        memcpy(gbrom + 0x104, nintendo_logo, sizeof(nintendo_logo));
+        memcpy(gbrom + 0x134, "TESTGB", 6);
+        /* $0100: LD A,$20; LDH ($00),A; LDH A,($00); LD ($C000),A; HALT */
+        gbrom[0x100] = 0x3E; gbrom[0x101] = 0x20;
+        gbrom[0x102] = 0xE0; gbrom[0x103] = 0x00;
+        /* Jump over header at $0100..$014F -> put JP $0150 at $0100! */
+        gbrom[0x100] = 0x00; gbrom[0x101] = 0xC3; gbrom[0x102] = 0x50; gbrom[0x103] = 0x01;
+        {
+            static const u8 code[] = {
+                0x3E, 0x20, 0xE0, 0x00,       /* select D-pad */
+                0xF0, 0x00, 0xEA, 0x00, 0xC0, /* read $FF00 -> WRAM $C000 */
+                0x3E, 0x91, 0xE0, 0x40,       /* LCD on */
+                0x76                          /* HALT */
+            };
+            memcpy(gbrom + 0x150, code, sizeof(code));
+        }
+
+        CHECK_EQ(gb_is_rom(gbrom, sizeof(gbrom), "demo.gb"), 1);
+        CHECK_EQ(gb_load_rom(&gb, gbrom, sizeof(gbrom)), 0);
+        CHECK_EQ(strcmp(gb.title, "TESTGB"), 0);
+        gb_set_buttons(&gb, GB_BTN_RIGHT);
+        gb_run_frame(&gb);
+        CHECK_EQ(gb.wram[0] & 0x01u, 0u); /* Active-low Right bit == 0 when pressed */
+        CHECK_EQ(gb.frames, 1u);
+        CHECK(gb.fb[0] != 0u);
+
+        CHECK_EQ(wol_build_magic_packet(mac, wol), 102u);
+        CHECK_EQ(wol[0], 0xFFu);
+        CHECK_EQ(wol[5], 0xFFu);
+        CHECK_EQ(memcmp(wol + 6, mac, 6), 0);
+        CHECK_EQ(memcmp(wol + 96, mac, 6), 0);
     }
 }
 

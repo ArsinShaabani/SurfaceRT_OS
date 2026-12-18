@@ -51,45 +51,32 @@ static inline void fb_mark_dirty(u32 x, u32 y, u32 w, u32 h)
     }
 }
 
-/* Cortex-A15 32-byte (8-word) burst fill for L2-cached RAM & WC VRAM */
+/* Cortex-A15 32-byte (8-word) unrolled burst fill for L2-cached RAM & WC VRAM */
 static void fast_fill32(u32 *dst, u32 count, u32 px)
 {
-#if defined(__arm__)
     while (count >= 8u) {
-        __asm__ __volatile__(
-            "mov r4, %2\n\t"
-            "mov r5, %2\n\t"
-            "mov r6, %2\n\t"
-            "mov r7, %2\n\t"
-            "stmia %0!, {r4, r5, r6, r7}\n\t"
-            "stmia %0!, {r4, r5, r6, r7}\n\t"
-            : "+r"(dst)
-            : "0"(dst), "r"(px)
-            : "r4", "r5", "r6", "r7", "memory");
+        dst[0] = px; dst[1] = px; dst[2] = px; dst[3] = px;
+        dst[4] = px; dst[5] = px; dst[6] = px; dst[7] = px;
+        dst += 8u;
         count -= 8u;
     }
-#endif
     while (count--) {
         *dst++ = px;
     }
 }
 
-/* Cortex-A15 32-byte (8-word) burst copy: L2-cached backbuffer -> WC VRAM */
+/* Cortex-A15 32-byte (8-word) unrolled burst copy: L2-cached backbuffer -> WC VRAM */
 static void fast_copy32(u32 *dst, const u32 *src, u32 count)
 {
-#if defined(__arm__)
     while (count >= 8u) {
-        __asm__ __volatile__(
-            "ldmia %1!, {r4, r5, r6, r7}\n\t"
-            "stmia %0!, {r4, r5, r6, r7}\n\t"
-            "ldmia %1!, {r4, r5, r6, r7}\n\t"
-            "stmia %0!, {r4, r5, r6, r7}\n\t"
-            : "+r"(dst), "+r"(src)
-            :
-            : "r4", "r5", "r6", "r7", "memory");
+        u32 a = src[0], b = src[1], c = src[2], d = src[3];
+        u32 e = src[4], f = src[5], g = src[6], h = src[7];
+        dst[0] = a; dst[1] = b; dst[2] = c; dst[3] = d;
+        dst[4] = e; dst[5] = f; dst[6] = g; dst[7] = h;
+        dst += 8u;
+        src += 8u;
         count -= 8u;
     }
-#endif
     while (count--) {
         *dst++ = *src++;
     }
@@ -697,6 +684,13 @@ void fb_draw_icon(u32 x, u32 y, u32 size, const char *badge, u32 accent)
                                    (gx + gy) % 2 ? 0x00FFFFFF : accent);
             }
         }
+    } else if (strcmp(badge, "STUD") == 0) {
+        /* Creative Studio: Piano keys + Music note */
+        fb_fill_round_rect(x + 11, y + 16, size - 22, size - 28, 4, 0x00FFFFFF);
+        fb_fill_rect(x + 17, y + 16, 4, 14, 0x00101826);
+        fb_fill_rect(x + 24, y + 16, 4, 14, 0x00101826);
+        fb_fill_rect(x + 31, y + 16, 4, 14, 0x00101826);
+        fb_fill_rect(x + 11, y + 36, size - 22, 4, accent);
     } else if (strcmp(badge, "WIN") == 0) {
         /* Windows 4-pane Suite Icon */
         fb_fill_round_rect(x + 12, y + 12, 12, 12, 2, 0x0038BDF8);

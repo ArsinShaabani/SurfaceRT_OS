@@ -367,6 +367,142 @@ def build_demo_nes_rom():
     return bytes(header) + bytes(prg) + bytes(chr_rom)
 
 
+def build_demo_gb_rom():
+    """Build a genuine 32 KiB playable Game Boy DMG cartridge for /ROMS/DEMO.GB.
+
+    Real LR35902 machine code: loads brick & hero tiles into VRAM $8000,
+    draws a framed Game Boy arena in BG map $9800, enables VBlank IRQ, and
+    reads Joypad $FF00 every frame to move the hero sprite smoothly!
+    """
+    rom = bytearray(32768)
+
+    # Entry point $0100: NOP; JP $0150
+    rom[0x0100:0x0104] = bytes([0x00, 0xC3, 0x50, 0x01])
+    # Authentic Nintendo header logo bytes ($0104..$0133)
+    logo = bytes([
+        0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B,
+        0x03, 0x73, 0x00, 0x83, 0x00, 0x0C, 0x00, 0x0D,
+        0x00, 0x08, 0x11, 0x1F, 0x88, 0x89, 0x00, 0x0E,
+        0xDC, 0xCC, 0x6E, 0xE6, 0xDD, 0xDD, 0xD9, 0x99,
+        0xBB, 0xBB, 0x67, 0x63, 0x6E, 0x0E, 0xEC, 0xCC,
+        0xDD, 0xDC, 0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E,
+    ])
+    rom[0x0104:0x0134] = logo
+    rom[0x0134:0x0143] = b"SURFACE GB DEMO".ljust(15, b"\x00")
+    # Header checksum at $014D
+    csum = 0
+    for b in rom[0x0134:0x014D]:
+        csum = (csum - b - 1) & 0xFF
+    rom[0x014D] = csum
+
+    # Tile data at $0300 (3 tiles x 16 bytes = 48 bytes)
+    def gb_tile(rows):
+        out = bytearray(16)
+        for r in range(8):
+            lo = 0
+            hi = 0
+            for c in range(8):
+                v = rows[r][c]
+                if v & 1:
+                    lo |= (0x80 >> c)
+                if v & 2:
+                    hi |= (0x80 >> c)
+            out[r * 2] = lo
+            out[r * 2 + 1] = hi
+        return bytes(out)
+
+    t0 = gb_tile([[0] * 8 for _ in range(8)])
+    t1 = gb_tile([
+        [3, 3, 3, 3, 3, 3, 3, 2],
+        [3, 1, 1, 1, 1, 1, 1, 2],
+        [3, 1, 2, 2, 2, 2, 1, 2],
+        [2, 2, 2, 2, 2, 2, 2, 2],
+        [1, 1, 2, 3, 1, 1, 1, 2],
+        [1, 1, 2, 3, 1, 1, 1, 2],
+        [1, 1, 2, 3, 1, 1, 1, 2],
+        [2, 2, 2, 2, 2, 2, 2, 2],
+    ])
+    t2 = gb_tile([
+        [0, 0, 3, 3, 3, 3, 0, 0],
+        [0, 3, 2, 2, 2, 2, 3, 0],
+        [3, 2, 3, 1, 1, 3, 2, 3],
+        [3, 2, 1, 1, 1, 1, 2, 3],
+        [3, 2, 1, 3, 3, 1, 2, 3],
+        [3, 2, 2, 2, 2, 2, 2, 3],
+        [0, 3, 1, 3, 3, 1, 3, 0],
+        [0, 0, 3, 0, 0, 3, 0, 0],
+    ])
+    rom[0x0300:0x0330] = t0 + t1 + t2
+
+    # VBlank ISR at $0040: JP $0200
+    rom[0x0040:0x0043] = bytes([0xC3, 0x00, 0x02])
+
+    # Main init at $0150
+    c = bytearray()
+    c += bytes([0xF3])                    # DI
+    c += bytes([0x31, 0xFE, 0xFF])        # LD SP, $FFFE
+    # Copy 48 bytes of tiles from $0300 to VRAM $8000
+    c += bytes([0x21, 0x00, 0x03])        # LD HL, $0300
+    c += bytes([0x11, 0x00, 0x80])        # LD DE, $8000
+    c += bytes([0x06, 48])                # LD B, 48
+    loop1 = 0x0150 + len(c)
+    c += bytes([0x2A, 0x12, 0x13, 0x05])  # LD A,(HL+); LD (DE),A; INC DE; DEC B
+    c += bytes([0x20, (loop1 - (0x0150 + len(c) + 2)) & 0xFF])
+
+    # Clear BG map $9800 (32x18 = 576 bytes) to 0, then draw border row 0 & 17 = tile 1
+    c += bytes([0x21, 0x00, 0x98])        # LD HL, $9800
+    c += bytes([0x01, 0x40, 0x02])        # LD BC, 576
+    loop2 = 0x0150 + len(c)
+    c += bytes([0x3E, 0x00, 0x22, 0x0B])  # LD A,0; LD (HL+),A; DEC BC
+    c += bytes([0x78, 0xB1])              # LD A,B; OR C
+    c += bytes([0x20, (loop2 - (0x0150 + len(c) + 2)) & 0xFF])
+
+    # Top border (20 tiles at $9800)
+    c += bytes([0x21, 0x00, 0x98, 0x06, 20, 0x3E, 0x01])
+    lt = 0x0150 + len(c)
+    c += bytes([0x22, 0x05, 0x20, (lt - (0x0150 + len(c) + 4)) & 0xFF])
+    # Bottom border (20 tiles at $9800 + 17*32 = $9A20)
+    c += bytes([0x21, 0x20, 0x9A, 0x06, 20, 0x3E, 0x01])
+    lb = 0x0150 + len(c)
+    c += bytes([0x22, 0x05, 0x20, (lb - (0x0150 + len(c) + 4)) & 0xFF])
+
+    # Init Hero Sprite 0 in OAM $FE00: Y=80, X=84, Tile=2, Attr=0
+    c += bytes([0x3E, 80, 0xEA, 0x00, 0xFE])
+    c += bytes([0x3E, 84, 0xEA, 0x01, 0xFE])
+    c += bytes([0x3E, 2,  0xEA, 0x02, 0xFE])
+    c += bytes([0x3E, 0,  0xEA, 0x03, 0xFE])
+
+    # Set Palettes & LCDC ($93 = LCD on, BG on, Sprites on, unsigned tiles $8000)
+    c += bytes([0x3E, 0xE4, 0xE0, 0x47])  # BGP = 11 10 01 00
+    c += bytes([0x3E, 0xE4, 0xE0, 0x48])  # OBP0 = 11 10 01 00
+    c += bytes([0x3E, 0x93, 0xE0, 0x40])  # LCDC = $93
+    c += bytes([0x3E, 0x01, 0xE0, 0xFF])  # IE = VBlank
+    c += bytes([0xFB])                    # EI
+    idle = 0x0150 + len(c)
+    c += bytes([0x76, 0xC3, idle & 0xFF, (idle >> 8) & 0xFF])  # HALT; JP idle
+    rom[0x0150:0x0150 + len(c)] = c
+
+    # VBlank Handler at $0200: read Joypad D-pad ($FF00 with bit4=0) & move sprite 0
+    v = bytearray()
+    v += bytes([0x3E, 0x20, 0xE0, 0x00])  # select D-pad (P14=0, P15=1)
+    v += bytes([0xF0, 0x00, 0x47])        # LD A,($FF00); LD B,A (active-low: b0=R,b1=L,b2=U,b3=D)
+    # Right (bit 0 == 0): inc X ($FE01)
+    v += bytes([0xCB, 0x40, 0x20, 0x07])  # BIT 0,B; JR NZ,+7
+    v += bytes([0xFA, 0x01, 0xFE, 0x3C, 0xEA, 0x01, 0xFE])
+    # Left (bit 1 == 0): dec X ($FE01)
+    v += bytes([0xCB, 0x48, 0x20, 0x07])  # BIT 1,B; JR NZ,+7
+    v += bytes([0xFA, 0x01, 0xFE, 0x3D, 0xEA, 0x01, 0xFE])
+    # Up (bit 2 == 0): dec Y ($FE00)
+    v += bytes([0xCB, 0x50, 0x20, 0x07])  # BIT 2,B; JR NZ,+7
+    v += bytes([0xFA, 0x00, 0xFE, 0x3D, 0xEA, 0x00, 0xFE])
+    # Down (bit 3 == 0): inc Y ($FE00)
+    v += bytes([0xCB, 0x58, 0x20, 0x07])  # BIT 3,B; JR NZ,+7
+    v += bytes([0xFA, 0x00, 0xFE, 0x3C, 0xEA, 0x00, 0xFE])
+    v += bytes([0xD9])                    # RETI
+    rom[0x0200:0x0200 + len(v)] = v
+    return bytes(rom)
+
+
 def build_esp(build_dir, size, loader, kernel, modules, platform=DEFAULT_PLATFORM,
               firmware_dir=None, wifi_ssid="", wifi_pass=""):
     fs = fat32.Fat32Builder(size, cluster_bytes=512, label="SRTOSESP")
@@ -382,28 +518,29 @@ def build_esp(build_dir, size, loader, kernel, modules, platform=DEFAULT_PLATFOR
                 ("%s\n%s\n%s\n%s\n" %
                  (platform, soc["board"], soc["soc"], soc["cpu"])).encode())
     fs.add_file("/SRTOS/DEFAULT", b"srtos".ljust(16, b"\x00"))
-    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 3.2.0 (WinSuite + Portrait NES)\n"
+    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 4.0.0 (Tegra 4 Ultimate Edition)\n"
                                    "built %s\n" % time.strftime("%Y-%m-%d %H:%M:%S")
                                    ).encode())
 
-    # Always create /ROMS folder for user game cartridges (.nes, .rom, .ch8, .smd, .md)
+    # Always create /ROMS & /ROMS/SAVES for user game cartridges (.nes, .gb, .gbc, .rom, .ch8, .smd, .md)
     fs.mkdir("/ROMS")
+    fs.mkdir("/ROMS/SAVES")
     fs.add_file("/ROMS/README.TXT", (
-        "SurfaceRT_OS /ROMS Game Cartridge Directory\r\n"
-        "===========================================\r\n"
-        "Copy your retro game ROM files into this /ROMS folder!\r\n"
+        "SurfaceRT_OS v4.0 /ROMS Game Cartridge Directory\r\n"
+        "================================================\r\n"
+        "Copy retro game ROMs here (or beam wirelessly with rom_drop.py!)\r\n"
         "\r\n"
         "Supported formats:\r\n"
-        "  - .NES  : Nintendo Entertainment System (6502 + PPU, Mapper 0/2/3)\r\n"
-        "  - .CH8  : CHIP-8 classic arcade ROMs\r\n"
-        "  - .ROM  : Auto-detected (NES iNES / CHIP-8 / Sega Genesis header)\r\n"
-        "  - .SMD / .MD / .BIN : Sega Genesis / Mega Drive cartridge inspector\r\n"
+        "  - .NES       : Nintendo NES (6502 + PPU, Mapper 0/2/3 + Save/Load + 2X)\r\n"
+        "  - .GB / .GBC : Nintendo Game Boy (LR35902 + 160x144 LCD + 3 Palettes)\r\n"
+        "  - .CH8       : CHIP-8 classic arcade ROMs\r\n"
+        "  - .SMD / .MD : Sega Genesis / Mega Drive cartridge inspector\r\n"
         "\r\n"
-        "Open 'RetroEmu' on the SurfaceRT_OS Home Screen (or tap any ROM\r\n"
-        "in File Explorer) to play in Portrait Gamepad or Fullscreen mode.\r\n"
-        "Supports On-Screen Touch Gamepad + USB Gamepad + Keyboard.\r\n"
+        "Open 'RetroEmu' on the Home Screen (or tap any ROM in WinSuite)\r\n"
+        "to play in Portrait Gamepad or Fullscreen mode with Touch/USB Pad.\r\n"
     ).encode("utf-8"))
     fs.add_file("/ROMS/DEMO.NES", build_demo_nes_rom())
+    fs.add_file("/ROMS/DEMO.GB", build_demo_gb_rom())
 
     fw_dir = Path(firmware_dir) if firmware_dir else (ROOT / ".firmware")
     ssid = wifi_ssid.strip()
