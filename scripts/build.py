@@ -297,6 +297,32 @@ def build_boot(cross, build, jobs, verbose):
         run([sys.executable, str(elf2pe_py), str(elf),
              str(efi)], quiet=not verbose)
     print("    -> %s (%d bytes)" % (efi.relative_to(ROOT), efi.stat().st_size))
+
+    # Also build BOOTAPP.EFI (Subsystem 16, Machine 0x01C4) for 3-second FastBoot
+    # chainloaded via Microsoft-signed bootmgfw.efi / bootarm.efi + FASTBOOT.BCD.
+    app_objs, app_tasks = [], []
+    app_flags = flags + ["-DSRTOS_BOOTAPP=1"]
+    for src in BOOT_SOURCES:
+        source = ROOT / src
+        obj = object_path(build, "bootapp", source)
+        app_objs.append(obj)
+        if stale(obj, source):
+            cmd = [cc] + app_flags + ["-MMD", "-MP", "-c", str(source), "-o", str(obj)]
+            app_tasks.append((cmd, src + " (bootapp)"))
+    if app_tasks:
+        compile_many(jobs, app_tasks, verbose)
+
+    app_elf = Path(build) / "boot" / "bootapp.elf"
+    if app_tasks or not app_elf.exists():
+        run([cc] + app_flags + ld_flags + ["-o", str(app_elf)] + [str(o) for o in app_objs] +
+            ["-lgcc"], quiet=not verbose)
+    app_efi = Path(build) / "boot" / "BOOTAPP.EFI"
+    if (app_tasks or not app_efi.exists() or
+            app_efi.stat().st_mtime < app_elf.stat().st_mtime or
+            app_efi.stat().st_mtime < elf2pe_py.stat().st_mtime):
+        run([sys.executable, str(elf2pe_py), str(app_elf), str(app_efi),
+             "--subsystem", "16", "--machine", "0x01c4"], quiet=not verbose)
+    print("    -> %s (%d bytes)" % (app_efi.relative_to(ROOT), app_efi.stat().st_size))
     return 0
 
 

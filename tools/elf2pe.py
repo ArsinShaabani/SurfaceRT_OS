@@ -71,6 +71,7 @@ DOS_STUB_SIZE = 0x80  # Standard 128-byte DOS header + minimal stub (e_lfanew = 
 IMAGE_SUBSYSTEM_EFI_APPLICATION = 10
 IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER = 11
 IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER = 12
+IMAGE_SUBSYSTEM_WINDOWS_BOOT_APPLICATION = 16
 
 IMAGE_SCN_CNT_CODE = 0x00000020
 IMAGE_SCN_CNT_INITIALIZED_DATA = 0x00000040
@@ -297,7 +298,8 @@ def _rebase_sections(pe_sections, entries, delta):
 
 
 def build_pe(elf, subsystem, section_align=0x1000, file_align=0x200,
-             image_base=DEFAULT_IMAGE_BASE):
+             image_base=DEFAULT_IMAGE_BASE,
+             machine=IMAGE_FILE_MACHINE_ARMTHUMB_MIXED):
     loads = sorted(elf.loads, key=lambda p: p["vaddr"])
     base = min(p["vaddr"] for p in loads)
     if base < section_align:
@@ -446,7 +448,7 @@ def build_pe(elf, subsystem, section_align=0x1000, file_align=0x200,
     characteristics = (IMAGE_FILE_EXECUTABLE_IMAGE |
                        IMAGE_FILE_LARGE_ADDRESS_AWARE |
                        IMAGE_FILE_32BIT_MACHINE)
-    out += struct.pack("<HHIIIHH", IMAGE_FILE_MACHINE_ARMTHUMB_MIXED,
+    out += struct.pack("<HHIIIHH", machine,
                        len(pe_sections),
                        0, 0, 0, opt_size, characteristics)
     out += struct.pack(OPT_FMT, PE32_MAGIC, 11, 0,
@@ -520,14 +522,16 @@ def parse_pe(data):
                 base_of_code=base_code, base_of_data=base_data)
 
 
-def verify_pe(data, expect_subsystem):
+def verify_pe(data, expect_subsystem, expect_machine=None):
     info = parse_pe(data)
     errs = []
     if info["magic"] != PE32_MAGIC:
         errs.append("optional header magic 0x%x is not PE32" % info["magic"])
-    if info["machine"] != IMAGE_FILE_MACHINE_ARMTHUMB_MIXED:
-        errs.append("machine 0x%x is not EFI_IMAGE_MACHINE_ARMTHUMB_MIXED (0x1c2)"
-                    % info["machine"])
+    allowed_machines = ((expect_machine,) if expect_machine is not None
+                        else (IMAGE_FILE_MACHINE_ARMTHUMB_MIXED, IMAGE_FILE_MACHINE_ARMNT))
+    if info["machine"] not in allowed_machines:
+        errs.append("machine 0x%x not in expected %s"
+                    % (info["machine"], [hex(m) for m in allowed_machines]))
     if info["subsystem"] != expect_subsystem:
         errs.append("subsystem %d != %d" % (info["subsystem"], expect_subsystem))
     if info["image_base"] % 0x10000:
@@ -671,6 +675,8 @@ def main(argv):
     ap.add_argument("output", nargs="?")
     ap.add_argument("--subsystem", type=int,
                     default=IMAGE_SUBSYSTEM_EFI_APPLICATION)
+    ap.add_argument("--machine", type=lambda s: int(s, 0),
+                    default=IMAGE_FILE_MACHINE_ARMTHUMB_MIXED)
     ap.add_argument("--section-align", type=int, default=0x1000)
     ap.add_argument("--verify-only", action="store_true")
     ap.add_argument("--quiet", action="store_true")
@@ -689,10 +695,11 @@ def main(argv):
         else:
             with open(args.input, "rb") as f:
                 elf = Elf(f.read())
-            data = build_pe(elf, args.subsystem, args.section_align)
+            data = build_pe(elf, args.subsystem, args.section_align,
+                            machine=args.machine)
             with open(args.output, "wb") as f:
                 f.write(data)
-        info, errs = verify_pe(data, args.subsystem)
+        info, errs = verify_pe(data, args.subsystem, expect_machine=args.machine)
     except ToolError as exc:
         print("elf2pe: error: %s" % exc, file=sys.stderr)
         return 1

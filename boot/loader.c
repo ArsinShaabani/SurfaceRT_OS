@@ -16,7 +16,7 @@
 #include <srtos/bootinfo.h>
 #include <srtos/string.h>
 
-#define LOADER_VERSION "srtos-loader 1.7 (FastBoot PE32+)"
+#define LOADER_VERSION "srtos-loader 1.8 (3s BootApp FastBoot)"
 #define DEFAULT_KERNEL_BASE 0x82000000ull
 
 static efi_system_table *g_st;
@@ -133,6 +133,23 @@ static int poll_key(efi_input_key *k)
 /* ------------------------------------------------------------------- files --- */
 static efi_file *fs_root;
 
+static int fs_volume_has_kernel(efi_file *root)
+{
+    uint16_t kpath[32];
+    efi_file *f = 0;
+    size_t i;
+    static const char kname[] = "\\SRTOS\\KERNEL.ELF";
+    for (i = 0; kname[i] && i + 1 < 32; i++) {
+        kpath[i] = (uint16_t)(unsigned char)kname[i];
+    }
+    kpath[i] = 0;
+    if (!root || EFI_ERROR(root->open(root, &f, kpath, EFI_OPEN_MODE_READ, 0)) || !f) {
+        return 0;
+    }
+    f->close(f);
+    return 1;
+}
+
 static int fs_mount(void)
 {
     static efi_guid fs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
@@ -142,23 +159,52 @@ static int fs_mount(void)
     efi_status st;
 
     st = g_bs->handle_protocol(g_image_handle, &li_guid, (void **)&li);
-    if (EFI_ERROR(st) || !li) {
-        log_printf("loader: no LoadedImage protocol (0x%lx)\n", (unsigned long)st);
-        return -1;
+    if (!EFI_ERROR(st) && li && li->device_handle) {
+        st = g_bs->handle_protocol(li->device_handle, &fs_guid, (void **)&fs);
+        if (!EFI_ERROR(st) && fs) {
+            efi_file *cand = 0;
+            if (!EFI_ERROR(fs->open_volume(fs, &cand)) && cand) {
+                fs_root = cand;
+                if (fs_volume_has_kernel(fs_root)) {
+                    return 0;
+                }
+            }
+        }
     }
-    st = g_bs->handle_protocol(li->device_handle, &fs_guid, (void **)&fs);
-    if (EFI_ERROR(st) || !fs) {
-        log_printf("loader: no SimpleFileSystem on boot device (0x%lx)\n",
-                   (unsigned long)st);
-        return -1;
+
+    /* Fallback: scan all SimpleFileSystem volumes (e.g. when chainloaded from
+     * Windows Boot Manager on ESP while KERNEL.ELF lives on R:\ or USB). */
+    if (g_bs && g_bs->locate_handle_buffer) {
+        size_t nhandles = 0, i;
+        efi_handle *handles = 0;
+        st = g_bs->locate_handle_buffer(2u /* ByProtocol */, &fs_guid, 0,
+                                        &nhandles, &handles);
+        if (!EFI_ERROR(st) && handles) {
+            for (i = 0; i < nhandles; i++) {
+                efi_simple_file_system *sfs = 0;
+                efi_file *cand = 0;
+                if (EFI_ERROR(g_bs->handle_protocol(handles[i], &fs_guid, (void **)&sfs)) || !sfs) {
+                    continue;
+                }
+                if (EFI_ERROR(sfs->open_volume(sfs, &cand)) || !cand) {
+                    continue;
+                }
+                if (fs_volume_has_kernel(cand)) {
+                    fs_root = cand;
+                    g_bs->free_pool(handles);
+                    return 0;
+                }
+                cand->close(cand);
+            }
+            g_bs->free_pool(handles);
+        }
     }
-    st = fs->open_volume(fs, &fs_root);
-    if (EFI_ERROR(st) || !fs_root) {
-        log_printf("loader: cannot open EFI system partition (0x%lx)\n",
-                   (unsigned long)st);
-        return -1;
+
+    if (fs_root) {
+        return 0;
     }
-    return 0;
+    log_printf("loader: cannot open volume containing \\SRTOS\\KERNEL.ELF\n");
+    return -1;
 }
 
 static efi_status fs_open(const uint16_t *path, efi_file **out)
@@ -982,7 +1028,7 @@ static void load_and_jump(void)
     }
 }
 
-efi_status efi_main(efi_handle image_handle, efi_system_table *st)
+static efi_status efi_main_common(efi_handle image_handle, efi_system_table *st)
 {
     g_st = st;
     g_bs = st->boot_services;
@@ -991,7 +1037,7 @@ efi_status efi_main(efi_handle image_handle, efi_system_table *st)
     g_image_handle = image_handle;
 
     /* Grab GOP FIRST and draw Stage 1 BEFORE set_watchdog_timer so we can
-     * prove immediately whether BOOTARM.EFI entered cleanly! */
+     * prove immediately whether loader entered cleanly! */
     gop_setup();
     boot_progress_bar(1, 0x003B82F6u); /* Stage 1 (Blue): efi_main + GOP ready */
 
@@ -1009,3 +1055,94 @@ efi_status efi_main(efi_handle image_handle, efi_system_table *st)
     delay_ms(4000);
     return EFI_SUCCESS;
 }
+
+#ifdef SRTOS_BOOTAPP
+/*
+ * Restore Surface 2 UEFI ARM CP15 context saved by Microsoft bootmgfw.efi /
+ * bootarm.efi inside BL_FIRMWARE_DESCRIPTOR (PBOOT_APPLICATION_PARAMETER_BLOCK
+ * + FirmwareParametersOffset at +0x30):
+ *   +0x08: EFI_HANDLE        ImageHandle
+ *   +0x0C: EFI_SYSTEM_TABLE *SystemTable
+ *   +0x10: SCTLR             (CP15 c1, c0, 0)
+ *   +0x14: VBAR              (CP15 c12, c0, 0)
+ *   +0x20: TPIDRPRW          (CP15 c13, c0, 4)
+ *   +0x28: TTBR0 base | +0x2C: TTBR0 attr (CP15 c2, c0, 0)
+ *   +0x38: InterruptState    (non-zero => re-enable IRQ/FIQ)
+ */
+static void restore_uefi_context_from_bootmgr(const uint8_t *fw)
+{
+    uint32_t irq_state = *(const uint32_t *)(fw + 0x38u);
+    uint32_t ttbr0     = *(const uint32_t *)(fw + 0x28u) | *(const uint32_t *)(fw + 0x2Cu);
+    uint32_t tpidrprw  = *(const uint32_t *)(fw + 0x20u);
+    uint32_t sctlr     = *(const uint32_t *)(fw + 0x10u);
+    uint32_t vbar      = *(const uint32_t *)(fw + 0x14u);
+    uint32_t zero      = 0u;
+
+    __asm__ __volatile__("cpsid if\n\tisb" ::: "memory");
+
+    /* Switch TTBR0 back to UEFI identity-mapped page tables + invalidate TLB/BP */
+    __asm__ __volatile__(
+        "mcr p15, 0, %0, c2, c0, 0\n\t"
+        "isb\n\t"
+        "mcr p15, 0, %1, c8, c7, 0\n\t"
+        "mcr p15, 0, %1, c7, c5, 6\n\t"
+        "dsb\n\t"
+        "isb\n\t"
+        :: "r"(ttbr0), "r"(zero) : "memory");
+
+    /* Restore UEFI TPIDRPRW and SCTLR + invalidate TLB/BP */
+    __asm__ __volatile__(
+        "mcr p15, 0, %0, c13, c0, 4\n\t"
+        "isb\n\t"
+        "mcr p15, 0, %1, c1, c0, 0\n\t"
+        "mcr p15, 0, %2, c8, c7, 0\n\t"
+        "mcr p15, 0, %2, c7, c5, 6\n\t"
+        "dsb\n\t"
+        "isb\n\t"
+        :: "r"(tpidrprw), "r"(sctlr), "r"(zero) : "memory");
+
+    /* Restore UEFI VBAR and clear SCTLR.V (high vectors bit 13) */
+    __asm__ __volatile__(
+        "mcr p15, 0, %0, c12, c0, 0\n\t"
+        "mrc p15, 0, r3, c1, c0, 0\n\t"
+        "bic r3, r3, #0x2000\n\t"
+        "mcr p15, 0, r3, c1, c0, 0\n\t"
+        "isb\n\t"
+        :: "r"(vbar) : "r3", "memory");
+
+    if (irq_state) {
+        __asm__ __volatile__("cpsie if\n\tisb" ::: "memory");
+    }
+}
+
+__attribute__((section(".text.efi_main")))
+efi_status efi_main(void *params, void *lib_params)
+{
+    const uint8_t *p = (const uint8_t *)params;
+    const uint8_t *fw;
+    uint32_t fw_off;
+    efi_handle image_handle;
+    efi_system_table *st;
+    (void)lib_params;
+
+    if (!p) {
+        return (efi_status)0xC000000Du; /* STATUS_INVALID_PARAMETER */
+    }
+    fw_off = *(const uint32_t *)(p + 0x30u);
+    fw = p + fw_off;
+    restore_uefi_context_from_bootmgr(fw);
+
+    image_handle = (efi_handle)(uintptr_t)*(const uint32_t *)(fw + 0x08u);
+    st = (efi_system_table *)(uintptr_t)*(const uint32_t *)(fw + 0x0Cu);
+    if (!st) {
+        return (efi_status)0xC000000Du;
+    }
+    return efi_main_common(image_handle, st);
+}
+#else
+__attribute__((section(".text.efi_main")))
+efi_status efi_main(efi_handle image_handle, efi_system_table *st)
+{
+    return efi_main_common(image_handle, st);
+}
+#endif

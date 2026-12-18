@@ -21,9 +21,11 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 
 import fat32
 import gpt
+import mkbcd
 from platforms import PLATFORMS, DEFAULT_PLATFORM
 
 MIB = 1024 * 1024
@@ -516,7 +518,8 @@ def optimal_fat32_cluster_bytes(size_bytes):
 
 
 def build_usb_files_zip(zip_path, loader, kernel, modules, platform=DEFAULT_PLATFORM,
-                        firmware_dir=None, wifi_ssid="", wifi_pass=""):
+                        firmware_dir=None, wifi_ssid="", wifi_pass="",
+                        bootapp=None, fastboot_bcd=None):
     """Build a tiny (~1.5 MiB) ready-to-extract FAT32 USB ZIP (just like BMR and
     Tegra Jailbreak USB — zero raw GPT .img mismatch!). Format any USB drive as
     FAT32 in Windows and extract this ZIP straight to the USB root."""
@@ -534,14 +537,18 @@ def build_usb_files_zip(zip_path, loader, kernel, modules, platform=DEFAULT_PLAT
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("EFI/BOOT/BOOTARM.EFI", loader)
         zf.writestr("EFI/SRTOS/BOOTARM.EFI", loader)
+        if bootapp:
+            zf.writestr("EFI/SRTOS/BOOTAPP.EFI", bootapp)
         zf.writestr("EFI/Microsoft/Boot/bootmgfw.efi", loader)
         zf.writestr("bootmgr.efi", loader)
         zf.writestr("SRTOS/KERNEL.ELF", kernel)
+        if fastboot_bcd:
+            zf.writestr("SRTOS/FASTBOOT.BCD", fastboot_bcd)
         zf.writestr("SRTOS/BOOT.CFG", boot_cfg(platform).encode("utf-8"))
         zf.writestr("SRTOS/PLATFORM", ("%s\n%s\n%s\n%s\n" % (
             platform, soc["board"], soc["soc"], soc["cpu"])).encode("utf-8"))
         zf.writestr("SRTOS/DEFAULT", b"srtos".ljust(16, b"\x00"))
-        zf.writestr("SRTOS/VERSION", ("SurfaceRT_OS 4.2.0 (Wi-Fi Wake + MCLK Audio + Smart BootMaker)\n"
+        zf.writestr("SRTOS/VERSION", ("SurfaceRT_OS 4.3.0 (True 3s BootApp FastBoot + Wi-Fi + MCLK Audio)\n"
                                       "built %s\n" % time.strftime("%Y-%m-%d %H:%M:%S")).encode("utf-8"))
         if ssid:
             zf.writestr("SRTOS/WIFI.CFG", ("ssid=%s\npass=%s\n" % (ssid, pw)).encode("utf-8"))
@@ -585,7 +592,7 @@ def build_esp(build_dir, size, loader, kernel, modules, platform=DEFAULT_PLATFOR
                 ("%s\n%s\n%s\n%s\n" %
                  (platform, soc["board"], soc["soc"], soc["cpu"])).encode())
     fs.add_file("/SRTOS/DEFAULT", b"srtos".ljust(16, b"\x00"))
-    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 4.2.0 (Wi-Fi Wake + MCLK Audio + Smart BootMaker)\n"
+    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 4.3.0 (True 3s BootApp FastBoot + Wi-Fi + MCLK Audio)\n"
                                    "built %s\n" % time.strftime("%Y-%m-%d %H:%M:%S")
                                    ).encode())
 
@@ -733,6 +740,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     loader_path = os.path.join(args.build_dir, "boot", "BOOTARM.EFI")
+    bootapp_path = os.path.join(args.build_dir, "boot", "BOOTAPP.EFI")
     kernel_path = os.path.join(args.build_dir, "kernel", "KERNEL.ELF")
     if not os.path.exists(loader_path) or not os.path.exists(kernel_path):
         print("mkimage: build output missing; run make first", file=sys.stderr)
@@ -740,6 +748,11 @@ def main(argv=None):
 
     with open(loader_path, "rb") as f:
         loader = f.read()
+    bootapp = None
+    if os.path.exists(bootapp_path):
+        with open(bootapp_path, "rb") as f:
+            bootapp = f.read()
+    fastboot_bcd = mkbcd.build_fastboot_bcd()
     with open(kernel_path, "rb") as f:
         kernel = f.read()
 
@@ -802,7 +815,10 @@ def main(argv=None):
         "esp.img": esp,
         "srtos-disk.img": disk,
         "srtos-usb.img": bytes(usb),
+        "FASTBOOT.BCD": fastboot_bcd,
     }
+    if bootapp:
+        outputs["BOOTAPP.EFI"] = bootapp
     manifest = ["SurfaceRT_OS image manifest", "built: %s" % time.ctime(),
                 "platform: %s - %s (%s)" % (args.platform, soc["board"],
                                            soc["soc"]), ""]
@@ -817,7 +833,8 @@ def main(argv=None):
     zip_out = os.path.join(args.out, "SurfaceRT_OS-USB-FILES.zip")
     build_usb_files_zip(zip_out, loader, kernel, modules, args.platform,
                         firmware_dir=args.firmware_dir,
-                        wifi_ssid=args.wifi_ssid, wifi_pass=args.wifi_pass)
+                        wifi_ssid=args.wifi_ssid, wifi_pass=args.wifi_pass,
+                        bootapp=bootapp, fastboot_bcd=fastboot_bcd)
     print("  %-18s %10d bytes" % ("USB-FILES.zip", os.path.getsize(zip_out)))
 
     if args.usb_package:

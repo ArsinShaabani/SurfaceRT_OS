@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableDelayedExpansion
-title SurfaceRT_OS v4.2.3 Smart Dual-Boot Maker (Windows RT 8.1 Native CMD)
+title SurfaceRT_OS v4.3.0 - True 3-Second FastBoot Dual-Boot Maker (Windows RT 8.1)
 color 0B
 
 :: Check Administrator cleanly using bcdedit (zero PowerShell, zero infinite loop!)
@@ -30,7 +30,7 @@ if not exist "%SRCDIR%\SRTOS\KERNEL.ELF" (
 cls
 call :FIND_STATE
 echo ========================================================================
-echo   SurfaceRT_OS v4.2.3 Smart Dual-Boot Maker (100%% Windows RT 8.1 Safe)
+echo   SurfaceRT_OS v4.3.0 - True 3-Second FastBoot Maker (Windows RT Safe)
 echo ========================================================================
 echo   Source Folder : %SRCDIR%
 echo   Secure Boot   : !SB_TEXT!
@@ -40,11 +40,11 @@ echo.
 echo   Current Drives:
 wmic logicaldisk get caption,volumename,filesystem,size,freespace 2>nul | findstr /r /v "^$"
 echo.
-echo   [1] Install Safe 4 GB FAT32 Dual-Boot + 1-Click Desktop Launcher (Recommended)
+echo   [1] Install 3-Second FastBoot on 4 GB FAT32 (R:\) + 1-Click Desktop Icon
 echo   [2] Fast Update SurfaceRT_OS Files on Existing SRTOS Partition
 echo   [3] Reboot into SurfaceRT_OS RIGHT NOW (One-Shot - next reboot = Windows)
 echo   [4] Boot Order ^& UEFI Firmware Entries (Windows Default vs SurfaceRT_OS)
-echo   [5] Prepare / Repair Bootable USB Stick (+ Optional UEFI One-Shot Boot)
+echo   [5] Make True 3-Second FastBoot USB Stick (like Tegra Jailbreak USB)
 echo   [6] Uninstall SurfaceRT_OS UEFI Entry ^& Desktop Launcher
 echo   [0] Exit
 echo.
@@ -135,7 +135,7 @@ if "!TARGET_DRV!"=="" set "TARGET_DRV=R"
 
 set "PART_MB=4096"
 echo Creating a FAT32 partition (!TARGET_DRV!:\, label SRTOS) at the end of internal eMMC.
-echo (Windows C: will be shrunk safely; bootmgfw.efi is NEVER touched!)
+echo (Windows C: will be shrunk safely; Windows ESP bootmgfw.efi is NEVER touched!)
 set /p "PART_MB=Partition size in MB [Enter = 4096 MB (4 GB), or type e.g. 2048 / 1024]: "
 if "%PART_MB%"=="" set "PART_MB=4096"
 
@@ -170,11 +170,19 @@ echo [OK] Created !TARGET_DRV!:\ (%PART_MB% MB FAT32, label SRTOS)!
 
 :COPY_AND_BCD
 echo.
-echo Copying SurfaceRT_OS, ROMS, and Wi-Fi firmware to !TARGET_DRV!:\ ...
+echo Copying SurfaceRT_OS v4.3.0 (BOOTAPP.EFI + FASTBOOT.BCD + ROMS + Wi-Fi FW) to !TARGET_DRV!:\ ...
 call :COPY_FILES "!TARGET_DRV!"
 
-echo Registering clean UEFI Firmware entry via bcdedit /copy {bootmgr}...
-echo (100%% Windows RT 8.1 compatible; Windows remains #1 default!)
+:: Choose 3-second FastBoot path: Microsoft-signed Stage 0 (bootmgfw.efi) -> FASTBOOT.BCD -> BOOTAPP.EFI
+set "EFI_ENTRY_PATH=\EFI\SRTOS\BOOTARM.EFI"
+set "FASTBOOT_MODE=Direct UEFI (fallback)"
+if exist "!TARGET_DRV!:\EFI\Microsoft\Boot\bootmgfw.efi" if exist "!TARGET_DRV!:\EFI\Microsoft\Boot\BCD" if exist "!TARGET_DRV!:\EFI\SRTOS\BOOTAPP.EFI" (
+    set "EFI_ENTRY_PATH=\EFI\Microsoft\Boot\bootmgfw.efi"
+    set "FASTBOOT_MODE=TRUE 3-SECOND FASTBOOT (Signed Stage 0 -> FASTBOOT.BCD -> BOOTAPP.EFI)"
+)
+
+echo Registering UEFI Firmware entry via bcdedit /copy {bootmgr}...
+echo   Boot Chain: !FASTBOOT_MODE!
 if not "!GUID_RAW!"=="" (
     if /i not "!GUID_RAW!"=="{bootmgr}" if /i not "!GUID_RAW!"=="{fwbootmgr}" if /i not "!GUID_RAW!"=="{current}" (
         bcdedit /set {fwbootmgr} displayorder !GUID_RAW! /remove >nul 2>&1
@@ -196,16 +204,16 @@ if "!NEW_GUID!"=="" (
     goto MENU
 )
 
-echo Configuring UEFI entry !NEW_GUID! -^> !TARGET_DRV!:\EFI\SRTOS\BOOTARM.EFI ...
+echo Configuring UEFI entry !NEW_GUID! -^> !TARGET_DRV!:!EFI_ENTRY_PATH! ...
 bcdedit /set !NEW_GUID! device partition=!TARGET_DRV!:
 if !errorlevel! neq 0 (
     echo [ERROR] Failed to set device partition=!TARGET_DRV!:
     pause
     goto MENU
 )
-bcdedit /set !NEW_GUID! path \EFI\SRTOS\BOOTARM.EFI
+bcdedit /set !NEW_GUID! path !EFI_ENTRY_PATH!
 if !errorlevel! neq 0 (
-    echo [ERROR] Failed to set path \EFI\SRTOS\BOOTARM.EFI
+    echo [ERROR] Failed to set path !EFI_ENTRY_PATH!
     pause
     goto MENU
 )
@@ -217,13 +225,14 @@ call :MAKE_DESKTOP_LAUNCHER "!TARGET_DRV!" "!NEW_GUID!"
 
 echo.
 echo ========================================================================
-echo   SUCCESS! Safe UEFI Dual-Boot Installed on !TARGET_DRV!:\ (Windows 100%% Safe!)
+echo   SUCCESS! 3-Second FastBoot Installed on !TARGET_DRV!:\ (Windows 100%% Safe!)
 echo ========================================================================
-echo   * Windows RT 8.1 stays #1 DEFAULT (bootmgfw.efi was NOT modified!)
-echo   * UEFI Firmware Entry    : !NEW_GUID! -^> !TARGET_DRV!:\EFI\SRTOS\BOOTARM.EFI
+echo   * Mode                   : !FASTBOOT_MODE!
+echo   * Windows RT 8.1 stays   : #1 DEFAULT (Windows ESP was NOT modified!)
+echo   * UEFI Firmware Entry    : !NEW_GUID! -^> !TARGET_DRV!:!EFI_ENTRY_PATH!
 echo   * Drop NES/GB games into : !TARGET_DRV!:\ROMS\
 echo   * 1-Click Fast Boot      : Desktop -^> "Boot SurfaceRT_OS Now.cmd"
-echo     (Boots from internal eMMC in ~3s; next reboot returns to Windows RT!)
+echo     (Boots in ~3 seconds; next reboot returns to Windows RT!)
 echo.
 set "NOWBOOT="
 set /p "NOWBOOT=Reboot into SurfaceRT_OS right now? [Y/N]: "
@@ -242,8 +251,13 @@ if "!SRTOS_LETTER!"=="" (
 echo.
 echo Updating SurfaceRT_OS files on !SRTOS_LETTER!:\ ...
 call :COPY_FILES "!SRTOS_LETTER!"
-if not "!GUID_RAW!"=="" call :MAKE_DESKTOP_LAUNCHER "!SRTOS_LETTER!" "!GUID_RAW!"
-echo [OK] Updated !SRTOS_LETTER!:\ successfully!
+if not "!GUID_RAW!"=="" (
+    if exist "!SRTOS_LETTER!:\EFI\Microsoft\Boot\bootmgfw.efi" if exist "!SRTOS_LETTER!:\EFI\Microsoft\Boot\BCD" if exist "!SRTOS_LETTER!:\EFI\SRTOS\BOOTAPP.EFI" (
+        bcdedit /set !GUID_RAW! path \EFI\Microsoft\Boot\bootmgfw.efi >nul 2>&1
+    )
+    call :MAKE_DESKTOP_LAUNCHER "!SRTOS_LETTER!" "!GUID_RAW!"
+)
+echo [OK] Updated !SRTOS_LETTER!:\ to v4.3.0 FastBoot!
 pause
 goto MENU
 
@@ -307,17 +321,41 @@ goto MENU
 set "DST=%~1:"
 if not exist "%DST%\EFI\SRTOS" mkdir "%DST%\EFI\SRTOS"
 if not exist "%DST%\EFI\BOOT" mkdir "%DST%\EFI\BOOT"
+if not exist "%DST%\EFI\Microsoft\Boot" mkdir "%DST%\EFI\Microsoft\Boot"
+if not exist "%DST%\EFI\Microsoft\Boot\Fonts" mkdir "%DST%\EFI\Microsoft\Boot\Fonts"
+
+:: Copy our loaders (BOOTARM.EFI for direct UEFI + BOOTAPP.EFI for 3-second FastBoot)
 if exist "%SRCDIR%\EFI\SRTOS\BOOTARM.EFI" (
     copy /y "%SRCDIR%\EFI\SRTOS\BOOTARM.EFI" "%DST%\EFI\SRTOS\BOOTARM.EFI" >nul
-    copy /y "%SRCDIR%\EFI\SRTOS\BOOTARM.EFI" "%DST%\EFI\BOOT\BOOTARM.EFI" >nul
-) else (
+) else if exist "%SRCDIR%\EFI\BOOT\BOOTARM.EFI" (
     copy /y "%SRCDIR%\EFI\BOOT\BOOTARM.EFI" "%DST%\EFI\SRTOS\BOOTARM.EFI" >nul
-    copy /y "%SRCDIR%\EFI\BOOT\BOOTARM.EFI" "%DST%\EFI\BOOT\BOOTARM.EFI" >nul
 )
+if exist "%SRCDIR%\EFI\SRTOS\BOOTAPP.EFI" (
+    copy /y "%SRCDIR%\EFI\SRTOS\BOOTAPP.EFI" "%DST%\EFI\SRTOS\BOOTAPP.EFI" >nul
+)
+
+:: Copy kernel, config, FASTBOOT.BCD, ROMS, firmware, services
 if exist "%SRCDIR%\SRTOS" xcopy /e /i /y /q "%SRCDIR%\SRTOS" "%DST%\SRTOS" >nul
 if exist "%SRCDIR%\ROMS" xcopy /e /i /y /q "%SRCDIR%\ROMS" "%DST%\ROMS" >nul
 if exist "%SRCDIR%\FIRMWARE" xcopy /e /i /y /q "%SRCDIR%\FIRMWARE" "%DST%\FIRMWARE" >nul
 if exist "%SRCDIR%\SERVICES" xcopy /e /i /y /q "%SRCDIR%\SERVICES" "%DST%\SERVICES" >nul
+
+:: Stage 0 (Microsoft-signed local Windows RT bootmgfw.efi) + clean FASTBOOT.BCD!
+set "MS_EFI="
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM" (
+    if exist "%SystemRoot%\Boot\EFI\bootmgfw.efi" set "MS_EFI=%SystemRoot%\Boot\EFI\bootmgfw.efi"
+)
+if not "!MS_EFI!"=="" if exist "%SRCDIR%\SRTOS\FASTBOOT.BCD" if exist "%DST%\EFI\SRTOS\BOOTAPP.EFI" (
+    echo   Installing Microsoft-signed Stage 0: !MS_EFI!
+    copy /y "!MS_EFI!" "%DST%\EFI\Microsoft\Boot\bootmgfw.efi" >nul
+    copy /y "!MS_EFI!" "%DST%\EFI\BOOT\bootarm.efi" >nul
+    copy /y "%SRCDIR%\SRTOS\FASTBOOT.BCD" "%DST%\EFI\Microsoft\Boot\BCD" >nul
+    if exist "%SystemRoot%\Boot\Fonts\segoe_slboot.ttf" copy /y "%SystemRoot%\Boot\Fonts\segoe_slboot.ttf" "%DST%\EFI\Microsoft\Boot\Fonts\" >nul
+    if exist "%SystemRoot%\Boot\Fonts\wgl4_boot.ttf" copy /y "%SystemRoot%\Boot\Fonts\wgl4_boot.ttf" "%DST%\EFI\Microsoft\Boot\Fonts\" >nul
+) else (
+    :: Fallback: direct UEFI BOOTARM.EFI
+    if exist "%DST%\EFI\SRTOS\BOOTARM.EFI" copy /y "%DST%\EFI\SRTOS\BOOTARM.EFI" "%DST%\EFI\BOOT\BOOTARM.EFI" >nul
+)
 exit /b 0
 
 :MAKE_DESKTOP_LAUNCHER
@@ -326,7 +364,7 @@ set "LG=%~2"
 set "DESK_CMD=%USERPROFILE%\Desktop\Boot SurfaceRT_OS Now.cmd"
 (
     echo @echo off
-    echo :: 1-Click Fast Boot into SurfaceRT_OS ^(~3s from internal eMMC^). Next reboot returns to Windows RT!
+    echo :: 1-Click 3-Second FastBoot into SurfaceRT_OS. Next reboot returns to Windows RT!
     echo bcdedit /enum {current} ^>nul 2^>^&1
     echo if %%errorlevel%% neq 0 ^(
     echo     echo [!] Right-click "Boot SurfaceRT_OS Now.cmd" -^> Run as administrator

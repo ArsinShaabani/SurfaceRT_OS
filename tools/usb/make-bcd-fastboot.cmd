@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableDelayedExpansion
-title SurfaceRT_OS v4.2.3 - Bootable USB & UEFI One-Shot Setup (Windows RT Safe)
+title SurfaceRT_OS v4.3.0 - True 3-Second FastBoot USB Maker (Windows RT / PC Safe)
 color 0E
 
 bcdedit /enum {current} >nul 2>&1
@@ -20,11 +20,10 @@ if not exist "%SRCDIR%\SRTOS\KERNEL.ELF" (
 )
 
 echo ========================================================================
-echo   SurfaceRT_OS v4.2.3 - Bootable USB ^& UEFI One-Shot Setup
+echo   SurfaceRT_OS v4.3.0 - True 3-Second FastBoot USB Setup
 echo ========================================================================
-echo   TIP: For ~3-second FastBoot on Surface 2, use Option [1] in
-echo        SurfaceRT_OS-BootMaker.cmd (internal 4 GB FAT32 R:\ partition).
-echo        This tool prepares/repairs a direct UEFI FAT32 USB stick.
+echo   Uses the exact same signed Stage 0 + BCD + BootApp chain as Tegra
+echo   Jailbreak USB (zero 7-minute UEFI stall; zero bcdedit /bootapp errors!).
 echo.
 echo Detected drives:
 wmic logicaldisk get caption,volumename,filesystem,drivetype,size 2>nul | findstr /r /v "^$"
@@ -47,19 +46,14 @@ if not exist "%ROOT%\" (
     exit /b 1
 )
 
-:: Copy fresh SurfaceRT_OS files if running from an extracted folder outside the USB
+:: Copy fresh SurfaceRT_OS v4.3.0 files if running from an extracted folder
 if exist "%SRCDIR%\SRTOS\KERNEL.ELF" (
     if /i not "%SRCDIR%"=="%ROOT%" (
-        echo Copying fresh SurfaceRT_OS files from %SRCDIR% to %ROOT%\ ...
+        echo Copying SurfaceRT_OS v4.3.0 files from %SRCDIR% to %ROOT%\ ...
         if not exist "%ROOT%\EFI\BOOT" mkdir "%ROOT%\EFI\BOOT"
         if not exist "%ROOT%\EFI\SRTOS" mkdir "%ROOT%\EFI\SRTOS"
-        if exist "%SRCDIR%\EFI\SRTOS\BOOTARM.EFI" (
-            copy /y "%SRCDIR%\EFI\SRTOS\BOOTARM.EFI" "%ROOT%\EFI\SRTOS\BOOTARM.EFI" >nul
-            copy /y "%SRCDIR%\EFI\SRTOS\BOOTARM.EFI" "%ROOT%\EFI\BOOT\BOOTARM.EFI" >nul
-        ) else if exist "%SRCDIR%\EFI\BOOT\BOOTARM.EFI" (
-            copy /y "%SRCDIR%\EFI\BOOT\BOOTARM.EFI" "%ROOT%\EFI\SRTOS\BOOTARM.EFI" >nul
-            copy /y "%SRCDIR%\EFI\BOOT\BOOTARM.EFI" "%ROOT%\EFI\BOOT\BOOTARM.EFI" >nul
-        )
+        if exist "%SRCDIR%\EFI\SRTOS\BOOTAPP.EFI" copy /y "%SRCDIR%\EFI\SRTOS\BOOTAPP.EFI" "%ROOT%\EFI\SRTOS\BOOTAPP.EFI" >nul
+        if exist "%SRCDIR%\EFI\SRTOS\BOOTARM.EFI" copy /y "%SRCDIR%\EFI\SRTOS\BOOTARM.EFI" "%ROOT%\EFI\SRTOS\BOOTARM.EFI" >nul
         xcopy /e /i /y /q "%SRCDIR%\SRTOS" "%ROOT%\SRTOS" >nul
         if exist "%SRCDIR%\ROMS" xcopy /e /i /y /q "%SRCDIR%\ROMS" "%ROOT%\ROMS" >nul
         if exist "%SRCDIR%\FIRMWARE" xcopy /e /i /y /q "%SRCDIR%\FIRMWARE" "%ROOT%\FIRMWARE" >nul
@@ -67,77 +61,86 @@ if exist "%SRCDIR%\SRTOS\KERNEL.ELF" (
     )
 )
 
-if not exist "%ROOT%\SRTOS\KERNEL.ELF" (
-    echo [ERROR] %ROOT%\SRTOS\KERNEL.ELF not found!
-    echo Please extract SurfaceRT_OS-USB-FILES.zip to %ROOT%\ first.
+if not exist "%ROOT%\EFI\SRTOS\BOOTAPP.EFI" (
+    echo [ERROR] %ROOT%\EFI\SRTOS\BOOTAPP.EFI not found!
+    echo Please extract SurfaceRT_OS v4.3.0 USB-FILES.zip first.
+    pause
+    exit /b 1
+)
+if not exist "%ROOT%\SRTOS\FASTBOOT.BCD" (
+    echo [ERROR] %ROOT%\SRTOS\FASTBOOT.BCD not found!
     pause
     exit /b 1
 )
 
-:: Self-heal USB if an older script copied Microsoft bootmgfw.efi over EFI\BOOT\BOOTARM.EFI
-if not exist "%ROOT%\EFI\SRTOS" mkdir "%ROOT%\EFI\SRTOS"
-if not exist "%ROOT%\EFI\BOOT" mkdir "%ROOT%\EFI\BOOT"
-if exist "%ROOT%\EFI\SRTOS\BOOTARM.EFI" (
-    copy /y "%ROOT%\EFI\SRTOS\BOOTARM.EFI" "%ROOT%\EFI\BOOT\BOOTARM.EFI" >nul
-) else if exist "%ROOT%\EFI\BOOT\BOOTARM.EFI" (
-    copy /y "%ROOT%\EFI\BOOT\BOOTARM.EFI" "%ROOT%\EFI\SRTOS\BOOTARM.EFI" >nul
+:: Locate local Microsoft-signed ARM32 bootmgfw.efi / bootarm.efi
+set "MS_EFI="
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM" (
+    if exist "%SystemRoot%\Boot\EFI\bootmgfw.efi" set "MS_EFI=%SystemRoot%\Boot\EFI\bootmgfw.efi"
 )
-if exist "%ROOT%\EFI\Microsoft\Boot\BCD" del /f /q "%ROOT%\EFI\Microsoft\Boot\BCD" >nul 2>&1
-if exist "%ROOT%\bootmgr.efi" del /f /q "%ROOT%\bootmgr.efi" >nul 2>&1
-
-echo.
-echo [OK] Direct UEFI USB stick ready on %ROOT%\
-echo      Loader : %ROOT%\EFI\BOOT\BOOTARM.EFI (and \EFI\SRTOS\BOOTARM.EFI)
-echo      Kernel : %ROOT%\SRTOS\KERNEL.ELF
-echo.
-
-set "REG_USB="
-set /p "REG_USB=Register one-shot UEFI BootNext entry for %ROOT%\ and reboot now? [Y/N]: "
-if /i not "%REG_USB%"=="Y" (
+if "!MS_EFI!"=="" if exist "%SRCDIR%\Tegra_Jailbreak_USB\efi\boot\bootarm.efi" (
+    set "MS_EFI=%SRCDIR%\Tegra_Jailbreak_USB\efi\boot\bootarm.efi"
+)
+if "!MS_EFI!"=="" if exist "%~dp0..\..\..\Tegra_Jailbreak_USB\efi\boot\bootarm.efi" (
+    set "MS_EFI=%~dp0..\..\..\Tegra_Jailbreak_USB\efi\boot\bootarm.efi"
+)
+if "!MS_EFI!"=="" (
+    echo.
+    echo Could not auto-find Microsoft ARM32 bootmgfw.efi / bootarm.efi on this PC.
+    set /p "MS_EFI=Paste full path to Surface 2 bootarm.efi (or run this on Surface 2): "
+    set "MS_EFI=!MS_EFI:"=!"
+)
+if not exist "!MS_EFI!" (
+    echo [ERROR] File not found: !MS_EFI!
     pause
-    exit /b 0
+    exit /b 1
 )
 
-:: Remove any old "SurfaceRT_OS USB" firmware entry
-set "OLD_USB="
-set "CUR_ID="
-for /f "tokens=1,2*" %%A in ('bcdedit /enum firmware 2^>nul') do (
-    if /i "%%A"=="identifier" set "CUR_ID=%%B"
-    if /i "%%A"=="description" if /i "%%B %%C"=="SurfaceRT_OS USB" set "OLD_USB=!CUR_ID!"
-)
-if not "!OLD_USB!"=="" (
-    if /i not "!OLD_USB!"=="{bootmgr}" if /i not "!OLD_USB!"=="{fwbootmgr}" (
-        bcdedit /set {fwbootmgr} displayorder !OLD_USB! /remove >nul 2>&1
-        bcdedit /delete !OLD_USB! /f >nul 2>&1
+echo.
+echo Installing True 3-Second FastBoot chain on %ROOT%\ ...
+echo   Stage 0 (Signed): !MS_EFI!
+if not exist "%ROOT%\EFI\Boot" mkdir "%ROOT%\EFI\Boot"
+if not exist "%ROOT%\EFI\Microsoft\Boot" mkdir "%ROOT%\EFI\Microsoft\Boot"
+if not exist "%ROOT%\EFI\Microsoft\Boot\Fonts" mkdir "%ROOT%\EFI\Microsoft\Boot\Fonts"
+
+copy /y "!MS_EFI!" "%ROOT%\EFI\Boot\bootarm.efi" >nul
+copy /y "!MS_EFI!" "%ROOT%\EFI\Microsoft\Boot\bootmgfw.efi" >nul
+copy /y "%ROOT%\SRTOS\FASTBOOT.BCD" "%ROOT%\EFI\Microsoft\Boot\BCD" >nul
+if exist "%SystemRoot%\Boot\Fonts\segoe_slboot.ttf" copy /y "%SystemRoot%\Boot\Fonts\segoe_slboot.ttf" "%ROOT%\EFI\Microsoft\Boot\Fonts\" >nul
+if exist "%SystemRoot%\Boot\Fonts\wgl4_boot.ttf" copy /y "%SystemRoot%\Boot\Fonts\wgl4_boot.ttf" "%ROOT%\EFI\Microsoft\Boot\Fonts\" >nul
+
+echo.
+echo ========================================================================
+echo   SUCCESS! True 3-Second FastBoot USB ready on %ROOT%\
+echo ========================================================================
+echo   Stage 0: %ROOT%\EFI\Boot\bootarm.efi         (Microsoft-signed, ~1s!)
+echo   BCD    : %ROOT%\EFI\Microsoft\Boot\BCD       (0s timeout, BootApp)
+echo   Stage 1: %ROOT%\EFI\SRTOS\BOOTAPP.EFI        (SurfaceRT_OS BootApp)
+echo   Stage 2: %ROOT%\SRTOS\KERNEL.ELF
+echo.
+
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM" (
+    set "NOWUSB="
+    set /p "NOWUSB=Reboot from USB right now using UEFI BootNext? [Y/N]: "
+    if /i "!NOWUSB!"=="Y" (
+        set "USBID="
+        set "CUR_ID="
+        for /f "tokens=1-2" %%a in ('bcdedit /enum firmware 2^>nul') do (
+            set "ID=%%b"
+            if "!ID:~0,1!"=="{" set "CUR_ID=%%b"
+            if /i "%%b"=="USB" set "USBID=!CUR_ID!"
+            if /i "%%b"=="Universal" set "USBID=!CUR_ID!"
+        )
+        if not "!USBID!"=="" (
+            bcdedit /set {fwbootmgr} bootsequence !USBID!
+            if !errorlevel! equ 0 (
+                echo Rebooting into USB in 3 seconds...
+                shutdown /r /t 3
+                exit /b 0
+            )
+        )
+        echo [INFO] Hold Volume-Down + Power to boot from USB.
     )
 )
-
-set "USB_GUID="
-for /f "tokens=*" %%L in ('bcdedit /copy {bootmgr} /d "SurfaceRT_OS USB" 2^>^&1') do (
-    echo   %%L
-    for /f "tokens=2 delims={}" %%G in ("%%L") do (
-        echo {%%G}| findstr /r "^{[0-9a-fA-F][0-9a-fA-F]*-[0-9a-fA-F-]*}$" >nul && set "USB_GUID={%%G}"
-    )
-)
-if "!USB_GUID!"=="" (
-    echo [ERROR] bcdedit /copy {bootmgr} failed!
-    pause
-    exit /b 1
-)
-
-bcdedit /set !USB_GUID! device partition=%ROOT%
-bcdedit /set !USB_GUID! path \EFI\SRTOS\BOOTARM.EFI
-bcdedit /set {fwbootmgr} displayorder !USB_GUID! /addlast
-bcdedit /set {fwbootmgr} displayorder {bootmgr} /addfirst
-bcdedit /set {fwbootmgr} bootsequence !USB_GUID!
-if !errorlevel! neq 0 (
-    echo [ERROR] Failed to set UEFI BootNext!
-    pause
-    exit /b 1
-)
-
-echo.
-echo Rebooting into %ROOT%\EFI\SRTOS\BOOTARM.EFI in 3 seconds (next reboot = Windows RT)...
-shutdown /r /t 3
 pause
 exit /b 0
