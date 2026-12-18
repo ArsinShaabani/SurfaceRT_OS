@@ -62,14 +62,15 @@ void audio_synth_tone(s16 *out, u32 samples, u32 freq_hz,
 
 #ifndef SRTOS_HOST
 
-#define APBIF_BASE      TEGRA_AHUB_BASE
-#define APBIF_CH0_CTRL  0x00u
-#define APBIF_CH0_CLR   0x04u
-#define APBIF_CH0_STAT  0x08u
-#define APBIF_CH0_TX    0x0Cu
-#define I2S1_BASE       (TEGRA_AHUB_BASE + 0x400u)
-#define TEGRA_CLK_I2S1  11
-#define TEGRA_CLK_I2S0  30
+#define APBIF_BASE        TEGRA_AHUB_BASE
+#define APBIF_CH0_CTRL    0x00u
+#define APBIF_CH0_CLR     0x04u
+#define APBIF_CH0_STAT    0x08u
+#define APBIF_CH0_TX      0x0Cu
+#define I2S1_BASE         (TEGRA_AHUB_BASE + 0x400u)
+#define TEGRA_CLK_I2S1    11
+#define TEGRA_CLK_D_AUDIO 106  /* CLK_ENB_V bit 10: AHUB/APBIF clock domain */
+#define TEGRA_CLK_APB2APE 107  /* CLK_ENB_V bit 11: APB-to-APE bridge */
 
 static int g_hw_ready;
 static int g_codec_bus = -1;
@@ -104,8 +105,12 @@ int audio_init(void)
         }
     }
 
-    if (tegra_dev_accessible(TEGRA_CLK_I2S1) || tegra_dev_accessible(TEGRA_CLK_I2S0)) {
-        /* Enable AHUB APBIF CH0 TX (16-bit stereo packed) & I2S1 TX */
+    /* On Tegra 4 (T114), accessing TEGRA_AHUB_BASE (0x70080000) without
+     * D_AUDIO (106), APB2APE (107), AND I2S1 (11) ALL ungated and out of reset
+     * causes a hard APB bus lockup. Only touch AHUB MMIO when all 3 are active. */
+    if (tegra_dev_accessible(TEGRA_CLK_D_AUDIO) &&
+        tegra_dev_accessible(TEGRA_CLK_APB2APE) &&
+        tegra_dev_accessible(TEGRA_CLK_I2S1)) {
         writel(BIT(31) | BIT(6) | (3u << 4), APBIF_BASE + APBIF_CH0_CTRL);
         writel(readl(I2S1_BASE) | BIT(31), I2S1_BASE);
         g_hw_ready = 1;
@@ -113,7 +118,7 @@ int audio_init(void)
 
     snprintf(g_audio_status, sizeof(g_audio_status),
              "AHUB=%s | WM8962=%s | Vol %d%%",
-             g_hw_ready ? "ON" : "clk-off",
+             g_hw_ready ? "ON" : "standby",
              g_codec_bus >= 0 ? "i2c-ok" : "standby",
              g_volume);
     pr_info("audio: %s\n", g_audio_status);
