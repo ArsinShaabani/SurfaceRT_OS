@@ -697,6 +697,12 @@ void fb_draw_icon(u32 x, u32 y, u32 size, const char *badge, u32 accent)
                                    (gx + gy) % 2 ? 0x00FFFFFF : accent);
             }
         }
+    } else if (strcmp(badge, "WIN") == 0) {
+        /* Windows 4-pane Suite Icon */
+        fb_fill_round_rect(x + 12, y + 12, 12, 12, 2, 0x0038BDF8);
+        fb_fill_round_rect(x + 28, y + 12, 12, 12, 2, 0x0060A5FA);
+        fb_fill_round_rect(x + 12, y + 28, 12, 12, 2, 0x002563EB);
+        fb_fill_round_rect(x + 28, y + 28, 12, 12, 2, 0x0010B981);
     } else if (strcmp(badge, "FILE") == 0) {
         /* Folder icon */
         fb_fill_round_rect(x + 11, y + 14, 14, 6, 2, accent);

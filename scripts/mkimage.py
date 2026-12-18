@@ -382,7 +382,7 @@ def build_esp(build_dir, size, loader, kernel, modules, platform=DEFAULT_PLATFOR
                 ("%s\n%s\n%s\n%s\n" %
                  (platform, soc["board"], soc["soc"], soc["cpu"])).encode())
     fs.add_file("/SRTOS/DEFAULT", b"srtos".ljust(16, b"\x00"))
-    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 3.1.0 (Portrait NES/ROM Console)\n"
+    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 3.2.0 (WinSuite + Portrait NES)\n"
                                    "built %s\n" % time.strftime("%Y-%m-%d %H:%M:%S")
                                    ).encode())
 

@@ -23,6 +23,7 @@
 #include <srtos/ota.h>
 #include <srtos/audio.h>
 #include <srtos/nes.h>
+#include <srtos/diskmgr.h>
 #include "../boot/elfload.h"
 #include "../boot/efi.h"
 
@@ -1070,6 +1071,55 @@ static void test_v2_all_in_one_suite(void)
         CHECK_EQ(sega_parse_header(sega_hdr, sizeof(sega_hdr), &sinfo), 1);
         CHECK_EQ(strcmp(sinfo.title, "SONIC THE HEDGEHOG"), 0);
         CHECK_EQ(strcmp(sinfo.region, "JUE"), 0);
+    }
+
+    /* 8. WinSuite Disk Manager GPT & MBR Partition Parser */
+    {
+        u8 lba0[512], lba1[512], entries[2048];
+        struct disk_layout dl;
+        static const u8 guid_esp[16] = {
+            0x28,0x73,0x2A,0xC1, 0x1F,0xF8,0xD2,0x11,
+            0xBA,0x4B, 0x00,0xA0,0xC9,0x3E,0xC9,0x3B
+        };
+
+        memset(lba0, 0, sizeof(lba0));
+        memset(lba1, 0, sizeof(lba1));
+        memset(entries, 0, sizeof(entries));
+
+        /* GPT Header at LBA 1 */
+        memcpy(lba1, "EFI PART", 8);
+        lba1[80] = 16; /* num_entries = 16 */
+        lba1[84] = 128; /* entry_size = 128 */
+
+        /* Entry 0: EFI System Partition (LBA 2048 .. 83967 = 40 MiB) */
+        memcpy(entries, guid_esp, 16);
+        entries[32] = 0x00; entries[33] = 0x08; /* start = 2048 */
+        entries[40] = 0xFF; entries[41] = 0x47; entries[42] = 0x01; /* end = 83967 */
+        /* UTF-16LE name "SRTOS-ESP" */
+        {
+            const char *nm = "SRTOS-ESP";
+            for (u32 i = 0; nm[i]; i++) entries[56 + i * 2] = (u8)nm[i];
+        }
+
+        CHECK_EQ(diskmgr_parse_sectors(lba0, lba1, entries, sizeof(entries),
+                                       262144ull, 512u, &dl), 0);
+        CHECK_EQ(dl.scheme, DISK_SCHEME_GPT);
+        CHECK_EQ(dl.part_count, 1u);
+        CHECK_EQ(dl.parts[0].start_lba, 2048ull);
+        CHECK_EQ(dl.parts[0].size_mib, 40u);
+        CHECK_EQ(strcmp(dl.parts[0].name, "SRTOS-ESP"), 0);
+        CHECK_EQ(strcmp(dl.parts[0].type_label, "EFI System (FAT32)"), 0);
+
+        /* Legacy MBR fallback */
+        memset(lba1, 0, sizeof(lba1));
+        lba0[510] = 0x55; lba0[511] = 0xAA;
+        lba0[446 + 4] = 0x07; /* NTFS */
+        lba0[446 + 8] = 0x00; lba0[446 + 9] = 0x08; /* start 2048 */
+        lba0[446 + 12] = 0x00; lba0[446 + 13] = 0x00; lba0[446 + 14] = 0x02; /* 131072 sectors = 64 MiB */
+        CHECK_EQ(diskmgr_parse_sectors(lba0, lba1, NULL, 0, 262144ull, 512u, &dl), 0);
+        CHECK_EQ(dl.scheme, DISK_SCHEME_MBR);
+        CHECK_EQ(dl.part_count, 1u);
+        CHECK_EQ(dl.parts[0].size_mib, 64u);
     }
 }
 

@@ -58,8 +58,10 @@ void app_calc_register(void);
 void app_wifi_register(void);
 void app_system_register(void);
 
-/* Cross-app helpers: launch ROMs directly from File Explorer */
+/* Cross-app helpers: launch ROMs directly from File Explorer & Disk Manager actions */
 int app_retro_load_rom_file(const char *vfs_path);
 int app_emu_load_rom_file(const char *vfs_path);
+int sys_restore_windows_boot(char *msg, size_t cap);
+int sys_wipe_emmc(int full_zero, char *msg, size_t cap);
 
 #endif /* SRTOS_APP_H */
