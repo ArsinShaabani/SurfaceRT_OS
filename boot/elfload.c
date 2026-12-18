@@ -67,6 +67,20 @@ void elf_memcpy(void *dst, const void *src, uintptr_t n)
 {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
+    if ((((uintptr_t)d | (uintptr_t)s) & 3u) == 0u) {
+        uint32_t *dw = (uint32_t *)d;
+        const uint32_t *sw = (const uint32_t *)s;
+        while (n >= 16u) {
+            dw[0] = sw[0]; dw[1] = sw[1]; dw[2] = sw[2]; dw[3] = sw[3];
+            dw += 4; sw += 4; n -= 16u;
+        }
+        while (n >= 4u) {
+            *dw++ = *sw++;
+            n -= 4u;
+        }
+        d = (uint8_t *)dw;
+        s = (const uint8_t *)sw;
+    }
     while (n--) {
         *d++ = *s++;
     }
@@ -75,8 +89,23 @@ void elf_memcpy(void *dst, const void *src, uintptr_t n)
 void elf_memset(void *dst, int c, uintptr_t n)
 {
     uint8_t *d = (uint8_t *)dst;
+    uint8_t b = (uint8_t)c;
+    if ((((uintptr_t)d) & 3u) == 0u && n >= 16u) {
+        uint32_t w = (uint32_t)b | ((uint32_t)b << 8) |
+                     ((uint32_t)b << 16) | ((uint32_t)b << 24);
+        uint32_t *dw = (uint32_t *)d;
+        while (n >= 16u) {
+            dw[0] = w; dw[1] = w; dw[2] = w; dw[3] = w;
+            dw += 4; n -= 16u;
+        }
+        while (n >= 4u) {
+            *dw++ = w;
+            n -= 4u;
+        }
+        d = (uint8_t *)dw;
+    }
     while (n--) {
-        *d++ = (uint8_t)c;
+        *d++ = b;
     }
 }
 

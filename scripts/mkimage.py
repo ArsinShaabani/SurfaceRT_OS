@@ -503,9 +503,20 @@ def build_demo_gb_rom():
     return bytes(rom)
 
 
+def optimal_fat32_cluster_bytes(size_bytes):
+    """Pick the largest legal power-of-two FAT32 cluster size (>= 65525 clusters)
+    so UEFI Fat.efi scans a compact FAT table instead of thousands of 512B sectors."""
+    for cb in (4096, 2048, 1024, 512):
+        # Leave headroom for reserved sectors + 2 FAT copies
+        if (size_bytes // cb) >= 67500:
+            return cb
+    return 512
+
+
 def build_esp(build_dir, size, loader, kernel, modules, platform=DEFAULT_PLATFORM,
               firmware_dir=None, wifi_ssid="", wifi_pass=""):
-    fs = fat32.Fat32Builder(size, cluster_bytes=512, label="SRTOSESP")
+    fs = fat32.Fat32Builder(size, cluster_bytes=optimal_fat32_cluster_bytes(size),
+                            label="SRTOSESP")
     fs.mkdir("/EFI/BOOT")
     fs.add_file("/EFI/BOOT/BOOTARM.EFI", loader)
     fs.mkdir("/EFI/MICROSOFT/BOOT")
@@ -518,7 +529,7 @@ def build_esp(build_dir, size, loader, kernel, modules, platform=DEFAULT_PLATFOR
                 ("%s\n%s\n%s\n%s\n" %
                  (platform, soc["board"], soc["soc"], soc["cpu"])).encode())
     fs.add_file("/SRTOS/DEFAULT", b"srtos".ljust(16, b"\x00"))
-    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 4.0.0 (Tegra 4 Ultimate Edition)\n"
+    fs.add_file("/SRTOS/VERSION", ("SurfaceRT_OS 4.0.1 (FastBoot + Tegra 4 Ultimate)\n"
                                    "built %s\n" % time.strftime("%Y-%m-%d %H:%M:%S")
                                    ).encode())
 
@@ -648,7 +659,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="build SurfaceRT_OS images")
     ap.add_argument("--build-dir", default="build")
     ap.add_argument("--out", default="dist")
-    ap.add_argument("--esp-size", type=int, default=40 * MIB)
+    ap.add_argument("--esp-size", type=int, default=70 * MIB)
     ap.add_argument("--data-size", type=int, default=96 * MIB)
     ap.add_argument("--install-size", type=int, default=224 * MIB)
     ap.add_argument("--usb-package", action="store_true",
@@ -710,7 +721,8 @@ def main(argv=None):
     usb_total_sectors = install_start + install_sectors + BACKUP_GPT_SECTORS
     usb = bytearray(usb_total_sectors * SECTOR)
 
-    install_fs = fat32.Fat32Builder(install_sectors * SECTOR, cluster_bytes=512,
+    install_fs = fat32.Fat32Builder(install_sectors * SECTOR,
+                                    cluster_bytes=optimal_fat32_cluster_bytes(install_sectors * SECTOR),
                                     label="SRTOSINST")
     install_fs.add_file("/SRTOS-DISK.IMG", disk)
     install_fs.add_file("/README.TXT", README_INSTALL.encode())

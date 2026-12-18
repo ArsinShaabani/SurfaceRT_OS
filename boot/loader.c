@@ -16,7 +16,7 @@
 #include <srtos/bootinfo.h>
 #include <srtos/string.h>
 
-#define LOADER_VERSION "srtos-loader 1.5"
+#define LOADER_VERSION "srtos-loader 1.6 (FastBoot)"
 #define DEFAULT_KERNEL_BASE 0x82000000ull
 
 static efi_system_table *g_st;
@@ -25,6 +25,33 @@ static efi_simple_text_output *g_con;
 static efi_simple_text_input *g_con_in;
 static efi_handle g_image_handle;
 static struct srt_framebuffer g_fb;
+
+static void flush_range_for_kernel(uintptr_t start, uintptr_t len);
+
+/* Draw an instant visual boot-stage progress bar at top-left of the Surface
+ * logo screen (stages 1..6) using direct GOP writes (zero slow con_out). */
+static void boot_progress_bar(unsigned stage, uint32_t rgb_col)
+{
+    uint32_t stride, x0, y0, r, c, px;
+    volatile uint32_t *fb_base;
+    if (!g_fb.phys || g_fb.width < 320u || g_fb.height < 32u || stage == 0 || stage > 6u) {
+        return;
+    }
+    stride = g_fb.stride ? g_fb.stride : g_fb.width;
+    x0 = 16u + (stage - 1u) * 44u;
+    y0 = 12u;
+    px = (g_fb.format == SRT_FB_RGBX)
+         ? (((rgb_col & 0xFFu) << 16) | (rgb_col & 0xFF00u) | ((rgb_col >> 16) & 0xFFu))
+         : rgb_col;
+    fb_base = (volatile uint32_t *)(uintptr_t)g_fb.phys;
+    for (r = 0; r < 14u; r++) {
+        volatile uint32_t *row = fb_base + (size_t)(y0 + r) * stride + x0;
+        for (c = 0; c < 36u; c++) {
+            row[c] = px;
+        }
+        flush_range_for_kernel((uintptr_t)row, 36u * sizeof(uint32_t));
+    }
+}
 
 /* ------------------------------------------------------------------ output --- */
 static void con_write_utf8(const char *s)
@@ -213,29 +240,36 @@ static int gop_setup(void)
         return -1;
     }
 
-    /* Prefer 1920x1080 (Surface 2) or 1366x768 (Surface RT), otherwise largest
-     * linear pixel mode offered by firmware. Skip BLT-only mode (format 3). */
-    for (i = 0; i < gop->mode->max_mode; i++) {
-        efi_gop_mode_info *mi = 0;
-        size_t sz = 0;
-        uint64_t px;
-        if (EFI_ERROR(gop->query_mode(gop, i, &sz, &mi)) || !mi) {
-            continue;
-        }
-        if (mi->pixel_format >= 2u) {
-            continue;
-        }
-        if (mi->horizontal_resolution == 1920 && mi->vertical_resolution == 1080) {
-            best = i;
-            break;
-        }
-        px = (uint64_t)mi->horizontal_resolution * mi->vertical_resolution;
-        if (mi->horizontal_resolution == 1366 && mi->vertical_resolution == 768) {
-            best = i;
-            best_pixels = px;
-        } else if (px > best_pixels) {
-            best = i;
-            best_pixels = px;
+    /* Fast path: if firmware is already in a native linear high-res mode
+     * (Surface 2 = 1920x1080, Surface RT = 1366x768), skip slow query_mode loop! */
+    if (gop->mode->info && gop->mode->frame_buffer_base &&
+        gop->mode->info->pixel_format < 2u &&
+        gop->mode->info->horizontal_resolution >= 1280u &&
+        gop->mode->info->vertical_resolution >= 720u) {
+        best = gop->mode->mode;
+    } else {
+        for (i = 0; i < gop->mode->max_mode; i++) {
+            efi_gop_mode_info *mi = 0;
+            size_t sz = 0;
+            uint64_t px;
+            if (EFI_ERROR(gop->query_mode(gop, i, &sz, &mi)) || !mi) {
+                continue;
+            }
+            if (mi->pixel_format >= 2u) {
+                continue;
+            }
+            if (mi->horizontal_resolution == 1920 && mi->vertical_resolution == 1080) {
+                best = i;
+                break;
+            }
+            px = (uint64_t)mi->horizontal_resolution * mi->vertical_resolution;
+            if (mi->horizontal_resolution == 1366 && mi->vertical_resolution == 768) {
+                best = i;
+                best_pixels = px;
+            } else if (px > best_pixels) {
+                best = i;
+                best_pixels = px;
+            }
         }
     }
     if (best != 0xFFFFFFFFu && best != gop->mode->mode) {
@@ -259,10 +293,6 @@ static int gop_setup(void)
     g_fb.format = (gop->mode->info->pixel_format == 1u) ? SRT_FB_BGRX
                   : (gop->mode->info->pixel_format == 0u) ? SRT_FB_RGBX
                   : SRT_FB_UNKNOWN;
-    log_printf("loader: framebuffer %ux%u stride %u @ 0x%llx (%s)\n",
-               (unsigned)g_fb.width, (unsigned)g_fb.height, (unsigned)g_fb.stride,
-               (unsigned long long)g_fb.phys,
-               g_fb.format == SRT_FB_BGRX ? "BGRX" : "RGBX");
     return 0;
 }
 
@@ -602,8 +632,18 @@ static int interactive_menu(struct boot_cfg *cfg, int default_win)
     int pressed = 0;
     int drained = 0;
     int fallback = default_win ? 3 : (cfg->safe_mode ? 2 : 1);
-    int has_win_backup = fs_exists("\\EFI\\Microsoft\\Boot\\bootmgfw-windows.efi");
 
+    /* Instant fast-boot when timeout=0: never stall in UEFI Stall()/poll_key
+     * loops! Only check if a key (1/2/3/Vol-Up/Vol-Down) is already pressed. */
+    if (wait_ms == 0u) {
+        if (poll_key(&k)) {
+            if (k.unicode_char == '2') return 2;
+            if (k.unicode_char == '3' || k.unicode_char == 'w' || k.unicode_char == 'W') return 3;
+        }
+        return fallback;
+    }
+
+    int has_win_backup = fs_exists("\\EFI\\Microsoft\\Boot\\bootmgfw-windows.efi");
     if (has_win_backup) {
         unsigned db_wait = wait_ms ? wait_ms : 3000u;
         while (drained++ < 32 && poll_key(&k)) {
@@ -749,13 +789,9 @@ static void load_and_jump(void)
     cfg_data = fs_read_all(path, &cfg_len);
     if (cfg_data) {
         cfg_parse(&cfg, (const char *)cfg_data);
-        log_printf("loader: BOOT.CFG loaded (%u bytes, platform=%s)\n",
-                   (unsigned)cfg_len, cfg.platform);
         g_bs->free_pool(cfg_data);
-    } else {
-        log_printf("loader: no \\SRTOS\\BOOT.CFG, using defaults (%s)\n",
-                   cfg.platform);
     }
+    boot_progress_bar(2, 0x0006B6D4u); /* Stage 2 (Cyan): FS + BOOT.CFG ready */
 
     default_win = want_windows();
     choice = interactive_menu(&cfg, default_win);
@@ -785,7 +821,7 @@ static void load_and_jump(void)
         log_printf("loader: cannot read \\SRTOS\\%s - nothing to boot\n", cfg.kernel);
         return;
     }
-    log_printf("loader: kernel image %u bytes\n", (unsigned)kernel_len);
+    boot_progress_bar(3, 0x00FACC15u); /* Stage 3 (Yellow): KERNEL.ELF read */
 
     memset(&img, 0, sizeof(img));
     rc = elf_load_image(kernel_data, kernel_len, (uintptr_t)cfg.kernel_base,
@@ -795,9 +831,7 @@ static void load_and_jump(void)
         log_printf("loader: ELF load failed (%d)\n", rc);
         return;
     }
-    log_printf("loader: kernel @ 0x%lx (link 0x%lx) entry 0x%lx (%u relocs)\n",
-               (unsigned long)img.load_base, (unsigned long)img.link_base,
-               (unsigned long)img.entry, (unsigned)img.relocations);
+    boot_progress_bar(4, 0x00F97316u); /* Stage 4 (Orange): ELF relocated */
 
     if (EFI_ERROR(g_bs->allocate_pages(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA,
                                        EFI_SIZE_TO_PAGES(sizeof(*bi)), &bi_phys))) {
@@ -834,21 +868,9 @@ static void load_and_jump(void)
     }
     strlcpy(bi->loader_version, LOADER_VERSION, sizeof(bi->loader_version));
 
-    if (!strcasecmp(cfg.platform, "tegra30")) {
-        preload_file_to_pages("\\FIRMWARE\\SD8897.BIN", &bi->wifi_fw_phys,
-                              &bi->wifi_fw_size);
-        if (!bi->wifi_fw_phys) {
-            preload_file_to_pages("\\FIRMWARE\\88W8797.BIN", &bi->wifi_fw_phys,
-                                  &bi->wifi_fw_size);
-        }
-    } else {
-        preload_file_to_pages("\\FIRMWARE\\88W8797.BIN", &bi->wifi_fw_phys,
-                              &bi->wifi_fw_size);
-        if (!bi->wifi_fw_phys) {
-            preload_file_to_pages("\\FIRMWARE\\SD8897.BIN", &bi->wifi_fw_phys,
-                                  &bi->wifi_fw_size);
-        }
-    }
+    /* Skip slow 521-700 KiB Wi-Fi firmware preload in UEFI (kernel mounts FAT32
+     * via fast 4-bit SDMMC and loads firmware blobs directly in milliseconds!).
+     * Only preload tiny WIFI.CFG (<100 bytes). */
     preload_file_to_pages("\\SRTOS\\WIFI.CFG", &bi->wifi_cfg_phys,
                           &bi->wifi_cfg_size);
 
@@ -889,11 +911,6 @@ static void load_and_jump(void)
                             (uint64_t)EFI_SIZE_TO_PAGES(bi->wifi_cfg_size) * EFI_PAGE_SIZE,
                             SRT_MEM_RESERVED);
     }
-    log_printf("loader: %u memory regions, RAM 0x%llx-0x%llx%s\n",
-               (unsigned)bi->mem_region_count, (unsigned long long)bi->ram_base,
-               (unsigned long long)(bi->ram_base + bi->ram_size),
-               cfg.safe_mode ? " [SAFE MODE]" : "");
-
     /* Pre-allocate a generous memory-map buffer once before ExitBootServices. */
     ebs_cap = 32768u;
     if (g_bs->allocate_pool(EFI_LOADER_DATA, ebs_cap, &ebs_map) != EFI_SUCCESS) {
@@ -901,7 +918,6 @@ static void load_and_jump(void)
         return;
     }
 
-    log_printf("loader: exiting boot services\n");
     for (used = 0; used < 6; used++) {
         efi_status st;
         size_t size = ebs_cap, map_key = 0, descsize = 0;
@@ -937,23 +953,7 @@ static void load_and_jump(void)
         return;
     }
 
-    /* Draw a 24x24 cyan checkpoint marker at top-right of the GOP framebuffer
-     * right after ExitBootServices() succeeds, without touching unmapped MMIO. */
-    if (g_fb.phys && g_fb.width >= 32u && g_fb.height >= 32u) {
-        uint32_t stride = g_fb.stride ? g_fb.stride : g_fb.width;
-        uint32_t x0 = g_fb.width - 32u;
-        uint32_t y0 = 8u;
-        uint32_t px = (g_fb.format == SRT_FB_RGBX) ? 0x00FFE500u : 0x0000E5FFu;
-        volatile uint32_t *fb_base = (volatile uint32_t *)(uintptr_t)g_fb.phys;
-        uint32_t r, c;
-        for (r = 0; r < 24u; r++) {
-            volatile uint32_t *row = fb_base + (size_t)(y0 + r) * stride + x0;
-            for (c = 0; c < 24u; c++) {
-                row[c] = px;
-            }
-            flush_range_for_kernel((uintptr_t)row, 24u * sizeof(uint32_t));
-        }
-    }
+    boot_progress_bar(5, 0x00A855F7u); /* Stage 5 (Purple): ExitBootServices OK */
     if (bi->wifi_fw_phys && bi->wifi_fw_size) {
         flush_range_for_kernel((uintptr_t)bi->wifi_fw_phys, bi->wifi_fw_size);
     }
@@ -962,6 +962,7 @@ static void load_and_jump(void)
     }
     flush_range_for_kernel((uintptr_t)bi, sizeof(*bi));
     flush_range_for_kernel(img.load_base, img.span);
+    boot_progress_bar(6, 0x0022C55Eu); /* Stage 6 (Green): Jumping to Kernel! */
     ((kernel_entry_fn)img.entry)(bi, SRT_BOOT_MAGIC);
     for (;;) {
     }
@@ -977,15 +978,14 @@ efi_status efi_main(efi_handle image_handle, efi_system_table *st)
 
     g_bs->set_watchdog_timer(0, 0, 0, 0);
 
-    log_printf("\n");
-    log_printf("SurfaceRT_OS loader 1.5 (" __DATE__ " " __TIME__ ")\n");
-    log_printf("target: Microsoft Surface 2 (Tegra 4) / Surface RT (Tegra 3)\n");
-    log_printf("\n");
+    /* Grab GOP first so we can draw an instant 6-stage progress bar over the
+     * Surface logo (zero slow con_out calls on normal boot!). */
+    gop_setup();
+    boot_progress_bar(1, 0x003B82F6u); /* Stage 1 (Blue): BOOTARM.EFI started! */
 
     if (fs_mount() != 0) {
         return EFI_LOAD_ERROR;
     }
-    gop_setup();
     load_and_jump();
 
     log_printf("loader: stopping. press the power button to reset.\n");
