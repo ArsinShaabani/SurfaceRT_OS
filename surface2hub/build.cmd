@@ -10,16 +10,18 @@ set "DIR=%~dp0"
 set "OUT=%DIR%bin"
 if not exist "%OUT%" mkdir "%OUT%"
 
-echo Compiling Surface2Hub.exe (.NET 4.5 AnyCPU -> native ARM32 on Windows RT + x64 on PC)...
+echo Compiling Surface2Hub.exe v2.0 (.NET 4.5 AnyCPU -> Apple iOS 27 Liquid Glass UI)...
 "%CSC%" /nologo /optimize+ /platform:anycpu /target:winexe ^
     /out:"%OUT%\Surface2Hub.exe" ^
     /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
     "%DIR%Core.cs" ^
+    "%DIR%LiquidGlass.cs" ^
     "%DIR%SystemModules.cs" ^
     "%DIR%RetroCores.cs" ^
     "%DIR%RetroConsoleModule.cs" ^
     "%DIR%RemoteAndDeckModules.cs" ^
     "%DIR%CreativeAndDeskModules.cs" ^
+    "%DIR%SettingsAndHomeModules.cs" ^
     "%DIR%Program.cs"
 if %errorlevel% neq 0 exit /b %errorlevel%
 

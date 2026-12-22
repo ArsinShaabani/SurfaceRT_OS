@@ -579,11 +579,11 @@ namespace Surface2Hub
             int w = _hudPanel.Width, h = _hudPanel.Height;
             g.DrawString("PC SENSORPANEL HUD — " + _pcHost, Theme.SubFont, new SolidBrush(Theme.Accent), 16, 10);
 
-            DrawGauge(g, new Rectangle(24, 42, 112, 112), _cpuPct, "CPU", Theme.Accent);
-            DrawGauge(g, new Rectangle(156, 42, 112, 112), _ramPct, "RAM", Theme.Green);
+            DrawGauge(g, new Rectangle(24, 34, 108, 108), _cpuPct, "CPU", Theme.Accent);
+            DrawGauge(g, new Rectangle(154, 34, 108, 108), _ramPct, "RAM", Theme.Green);
 
             g.DrawString(string.Format("RAM: {0:0.0} / {1:0.0} GB", _ramUsedGb, _ramTotalGb),
-                Theme.BodyFont, new SolidBrush(Theme.Muted), 152, 154);
+                Theme.BodyFont, new SolidBrush(Theme.Muted), 150, 144);
 
             // Live CPU history sparkline
             Rectangle gr = new Rectangle(290, 44, Math.Max(60, w - 310), h - 62);

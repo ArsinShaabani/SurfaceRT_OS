@@ -36,6 +36,15 @@ echo [4/4] Creating Desktop shortcut to Surface2Hub.exe...
 if exist "%~dp0Surface2Hub.exe" (
     echo @echo off > "%USERPROFILE%\Desktop\Launch Surface2Hub.cmd"
     echo start "" "%~dp0Surface2Hub.exe" >> "%USERPROFILE%\Desktop\Launch Surface2Hub.cmd"
+    echo.
+    set "AUTOSTART="
+    set /p "AUTOSTART=Launch Surface2Hub automatically on Windows Startup? [Y/N]: "
+    if /i "!AUTOSTART!"=="Y" (
+        reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "Surface2Hub" /t REG_SZ /d "\"%~dp0Surface2Hub.exe\"" /f >nul
+        echo [OK] Added Surface2Hub to Windows Startup ^(toggle anytime in Settings^)!
+    ) else (
+        reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "Surface2Hub" /f >nul 2>&1
+    )
 )
 
 echo.

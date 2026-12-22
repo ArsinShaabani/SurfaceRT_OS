@@ -9,19 +9,19 @@ namespace Surface2Hub
 {
     public static class Theme
     {
-        public static readonly Color Bg = Color.FromArgb(14, 17, 24);
-        public static readonly Color Panel = Color.FromArgb(22, 27, 38);
-        public static readonly Color Card = Color.FromArgb(30, 37, 52);
-        public static readonly Color CardHover = Color.FromArgb(40, 50, 70);
-        public static readonly Color Border = Color.FromArgb(52, 64, 88);
+        public static readonly Color Bg = Color.FromArgb(10, 18, 36);
+        public static readonly Color Panel = Color.FromArgb(18, 30, 56);
+        public static readonly Color Card = Color.FromArgb(26, 42, 74);
+        public static readonly Color CardHover = Color.FromArgb(36, 58, 98);
+        public static readonly Color Border = Color.FromArgb(68, 98, 148);
         public static readonly Color Accent = Color.FromArgb(56, 189, 248);
         public static readonly Color Accent2 = Color.FromArgb(139, 92, 246);
         public static readonly Color Green = Color.FromArgb(34, 197, 94);
         public static readonly Color Amber = Color.FromArgb(245, 158, 11);
         public static readonly Color Red = Color.FromArgb(239, 68, 68);
         public static readonly Color Pink = Color.FromArgb(236, 72, 153);
-        public static readonly Color Text = Color.FromArgb(241, 245, 249);
-        public static readonly Color Muted = Color.FromArgb(148, 163, 184);
+        public static readonly Color Text = Color.FromArgb(248, 250, 252);
+        public static readonly Color Muted = Color.FromArgb(176, 196, 222);
 
         public static Font TitleFont = new Font("Segoe UI", 16f, FontStyle.Bold);
         public static Font SubFont = new Font("Segoe UI", 11f, FontStyle.Bold);
@@ -31,19 +31,11 @@ namespace Surface2Hub
 
         public static Button MakeButton(string text, Color accent, int width, int height)
         {
-            Button b = new Button();
+            RoundedGlassButton b = new RoundedGlassButton(accent, false);
             b.Text = text;
             b.Width = width;
             b.Height = height;
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderSize = 1;
-            b.FlatAppearance.BorderColor = accent;
-            b.FlatAppearance.MouseOverBackColor = Color.FromArgb(
-                Math.Min(255, accent.R / 3 + 25),
-                Math.Min(255, accent.G / 3 + 25),
-                Math.Min(255, accent.B / 3 + 25));
-            b.BackColor = Card;
-            b.ForeColor = Text;
+            b.ForeColor = Color.White;
             b.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
             b.Cursor = Cursors.Hand;
             return b;
@@ -51,10 +43,13 @@ namespace Surface2Hub
 
         public static Button MakePrimaryButton(string text, Color bg, int width, int height)
         {
-            Button b = MakeButton(text, bg, width, height);
-            b.BackColor = bg;
+            RoundedGlassButton b = new RoundedGlassButton(bg, true);
+            b.Text = text;
+            b.Width = width;
+            b.Height = height;
             b.ForeColor = Color.White;
-            b.FlatAppearance.MouseOverBackColor = ControlPaint.Light(bg, 0.15f);
+            b.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            b.Cursor = Cursors.Hand;
             return b;
         }
 
@@ -77,6 +72,7 @@ namespace Surface2Hub
             l.Font = f;
             l.ForeColor = c;
             l.AutoSize = true;
+            l.UseMnemonic = false;
             l.BackColor = Color.Transparent;
             return l;
         }
@@ -98,6 +94,79 @@ namespace Surface2Hub
             lv.GridLines = false;
             lv.Font = BodyFont;
             lv.View = View.Details;
+        }
+    }
+
+    /// <summary>
+    /// Drop-in Button subclass painted as a glossy iOS 27 Liquid Glass water-drop pill so every
+    /// sub-module automatically inherits the translucent droplet aesthetic!
+    /// </summary>
+    public class RoundedGlassButton : Button
+    {
+        private readonly Color _accent;
+        private readonly bool _primary;
+        private bool _hover;
+        private bool _down;
+
+        public RoundedGlassButton(Color accent, bool primary)
+        {
+            _accent = accent;
+            _primary = primary;
+            this.FlatStyle = FlatStyle.Flat;
+            this.FlatAppearance.BorderSize = 0;
+            this.DoubleBuffered = true;
+            this.BackColor = Color.Transparent;
+            this.SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; _down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { _down = true; Invalidate(); base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { _down = false; Invalidate(); base.OnMouseUp(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            Color parentBg = Parent != null && Parent.BackColor != Color.Transparent ? Parent.BackColor : Theme.Panel;
+            using (SolidBrush clr = new SolidBrush(parentBg))
+                g.FillRectangle(clr, ClientRectangle);
+
+            Rectangle r = new Rectangle(1, 1, Math.Max(4, Width - 3), Math.Max(4, Height - 4));
+            float rad = Math.Min(16f, r.Height * 0.44f);
+            using (GraphicsPath gp = LiquidGlass.RoundedRect(r, rad))
+            {
+                Color c1 = _primary
+                    ? Color.FromArgb(_down ? 245 : (_hover ? 230 : 205), ControlPaint.Light(_accent, 0.15f))
+                    : Color.FromArgb(_down ? 120 : (_hover ? 95 : 65), _accent.R / 2 + 120, _accent.G / 2 + 120, _accent.B / 2 + 120);
+                Color c2 = _primary
+                    ? Color.FromArgb(_down ? 245 : (_hover ? 220 : 185), ControlPaint.Dark(_accent, 0.2f))
+                    : Color.FromArgb(_down ? 100 : (_hover ? 72 : 44), _accent);
+
+                using (LinearGradientBrush bg = new LinearGradientBrush(r, c1, c2, 110f))
+                    g.FillPath(bg, gp);
+
+                // Top water-drop specular curve
+                Region old = g.Clip;
+                g.SetClip(gp, CombineMode.Intersect);
+                using (LinearGradientBrush gl = new LinearGradientBrush(
+                    new Rectangle(r.X, r.Y, r.Width, Math.Max(4, r.Height / 2 + 2)),
+                    Color.FromArgb(_hover ? 125 : 92, 255, 255, 255),
+                    Color.FromArgb(0, 255, 255, 255), 90f))
+                    g.FillEllipse(gl, r.X - 6, r.Y - r.Height * 0.25f, r.Width + 12, r.Height * 0.78f);
+                g.Clip = old;
+
+                using (LinearGradientBrush rim = new LinearGradientBrush(r,
+                    Color.FromArgb(_hover ? 235 : 180, 255, 255, 255),
+                    Color.FromArgb(_hover ? 175 : 115, _accent), 125f))
+                using (Pen rp = new Pen(rim, _hover ? 1.7f : 1.25f))
+                    g.DrawPath(rp, gp);
+            }
+
+            using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter })
+            using (Brush tb = new SolidBrush(ForeColor))
+                g.DrawString(Text, Font, tb, r, sf);
         }
     }
 

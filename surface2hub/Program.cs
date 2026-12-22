@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Windows.Forms;
 
@@ -10,34 +11,83 @@ namespace Surface2Hub
     {
         private readonly PcAgentClient _pcClient = new PcAgentClient();
         private readonly List<HubModule> _modules = new List<HubModule>();
+        private readonly List<HubModule> _appModules = new List<HubModule>();
         private readonly Dictionary<string, HubModule> _byId = new Dictionary<string, HubModule>();
-        private readonly Dictionary<string, Button> _navBtns = new Dictionary<string, Button>();
 
-        private Panel _sidebar;
-        private Panel _topBar;
+        private DoubleBufferedPanel _topBar;
+        private DoubleBufferedPanel _dockBar;
         private Panel _contentHost;
-        private Label _activeTitle;
-        private Label _topClock;
         private HubModule _current;
 
         private RetroConsoleModule _retroMod;
         private EditorGalleryModule _editorMod;
         private ToolboxModule _toolboxMod;
+        private SettingsModule _settingsMod;
+
         private bool _isFullscreen = false;
+        private bool _immersiveContentFs = false;
+        private bool _showDock = true;
+
+        // Interactive rects on Top Status Bar & Floating Dock
+        private Rectangle _homeBtnRect;
+        private Rectangle _islandRect;
+        private Rectangle _setBtnRect;
+        private Rectangle _fsBtnRect;
+        private Rectangle _closeBtnRect;
+        private int _topHover = -1;
+
+        private readonly string[] _dockIds = { "home", "remote", "retro", "deck", "winsuite", "toolbox", "settings" };
+        private readonly List<Rectangle> _dockRects = new List<Rectangle>();
+        private Rectangle _dockPillRect;
+        private int _dockHover = -1;
 
         public MainForm()
         {
-            this.Text = "Surface2Hub v1.0 — All-in-One Windows RT / Surface 2 Suite";
-            this.Size = new Size(1280, 760);
-            this.MinimumSize = new Size(800, 520);
+            this.Text = "Surface2Hub v2.0 — iOS 27 Liquid Glass Edition";
+            this.Size = new Size(1280, 780);
+            this.MinimumSize = new Size(840, 560);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.BackColor = Theme.Bg;
             this.ForeColor = Theme.Text;
             this.KeyPreview = true;
+            this.DoubleBuffered = true;
+
+            _showDock = AppConfig.Get("show_dock", "1") == "1";
 
             BuildModules();
-            BuildShell();
+            BuildLiquidShell();
             SwitchTo("home");
+
+            WallpaperManager.ThemeChanged += delegate
+            {
+                if (!this.IsDisposed)
+                {
+                    _topBar.Invalidate();
+                    _dockBar.Invalidate();
+                    if (_current != null) _current.Invalidate(true);
+                }
+            };
+
+            this.Resize += delegate
+            {
+                WallpaperManager.EnsureSize(this.ClientSize);
+                LayoutTopBar();
+                LayoutDock();
+                _topBar.Invalidate();
+                _dockBar.Invalidate();
+            };
+
+            this.Shown += delegate
+            {
+                bool wantFs = AppConfig.Get("start_fullscreen", "1") == "1";
+                string[] cmdArgs = Environment.GetCommandLineArgs();
+                foreach (string a in cmdArgs)
+                {
+                    if (a == "--fullscreen") wantFs = true;
+                    if (a == "--windowed") wantFs = false;
+                }
+                if (wantFs) SetFullscreen(true);
+            };
 
             this.FormClosing += delegate
             {
@@ -48,19 +98,20 @@ namespace Surface2Hub
 
         private void BuildModules()
         {
-            _retroMod = new RetroConsoleModule(SetFullscreen);
+            _retroMod = new RetroConsoleModule(SetImmersiveFullscreen);
             _editorMod = new EditorGalleryModule();
             _toolboxMod = new ToolboxModule();
+            _settingsMod = new SettingsModule(SetFullscreen, SetDockVisible);
 
-            RemoteDisplayModule remoteMod = new RemoteDisplayModule(_pcClient, SetFullscreen);
+            RemoteDisplayModule remoteMod = new RemoteDisplayModule(_pcClient, SetImmersiveFullscreen);
             StreamDeckHudModule deckMod = new StreamDeckHudModule(_pcClient);
             WinSuiteModule winSuite = new WinSuiteModule(OpenFileInHub);
             PianoSynthModule pianoMod = new PianoSynthModule();
             SketchPadModule sketchMod = new SketchPadModule();
-            DeskClockModule clockMod = new DeskClockModule(SetFullscreen);
+            DeskClockModule clockMod = new DeskClockModule(SetImmersiveFullscreen);
             TouchCalcModule touchCalc = new TouchCalcModule();
 
-            List<HubModule> list = new List<HubModule>
+            _appModules.AddRange(new HubModule[]
             {
                 remoteMod,
                 _retroMod,
@@ -71,80 +122,235 @@ namespace Surface2Hub
                 sketchMod,
                 _editorMod,
                 clockMod,
-                touchCalc
-            };
+                touchCalc,
+                _settingsMod
+            });
 
-            HomeModule home = new HomeModule(list, SwitchTo);
+            LiquidHomeModule home = new LiquidHomeModule(
+                _appModules,
+                _pcClient,
+                SwitchTo,
+                SetFullscreen,
+                delegate { return _isFullscreen; });
+
             _modules.Add(home);
-            _modules.AddRange(list);
+            _modules.AddRange(_appModules);
 
             foreach (HubModule m in _modules)
                 _byId[m.ModuleId] = m;
         }
 
-        private void BuildShell()
+        private void BuildLiquidShell()
         {
-            // Top bar
-            _topBar = new Panel();
+            // Top Liquid Glass Status Bar + Dynamic Island
+            _topBar = new DoubleBufferedPanel();
             _topBar.Dock = DockStyle.Top;
-            _topBar.Height = 46;
-            _topBar.BackColor = Color.FromArgb(18, 22, 32);
+            _topBar.Height = 54;
+            _topBar.Paint += PaintTopBar;
+            _topBar.MouseMove += TopBarMouseMove;
+            _topBar.MouseUp += TopBarMouseUp;
+            _topBar.MouseLeave += delegate { _topHover = -1; _topBar.Invalidate(); };
 
-            Button menuBtn = Theme.MakeButton("=", Theme.Accent, 44, 34);
-            menuBtn.Location = new Point(8, 6);
-            menuBtn.Click += delegate { _sidebar.Visible = !_sidebar.Visible; };
-
-            Button homeBtn = Theme.MakeButton("HOME", Theme.Accent, 72, 34);
-            homeBtn.Location = new Point(58, 6);
-            homeBtn.Click += delegate { SwitchTo("home"); };
-
-            _activeTitle = Theme.MakeLabel("Surface2Hub", Theme.TitleFont, Theme.Text);
-            _activeTitle.Location = new Point(144, 9);
-
-            Button fsBtn = Theme.MakeButton("F11 Full", Theme.Accent2, 82, 34);
-            fsBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            fsBtn.Location = new Point(_topBar.Width - 196, 6);
-            fsBtn.Click += delegate { SetFullscreen(!_isFullscreen); };
-
-            _topClock = Theme.MakeLabel(DateTime.Now.ToString("HH:mm"), Theme.SubFont, Theme.Accent);
-            _topClock.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            _topClock.Location = new Point(_topBar.Width - 96, 13);
-
-            _topBar.Controls.AddRange(new Control[] { menuBtn, homeBtn, _activeTitle, fsBtn, _topClock });
-
-            // Left touch sidebar
-            _sidebar = new Panel();
-            _sidebar.Dock = DockStyle.Left;
-            _sidebar.Width = 196;
-            _sidebar.BackColor = Theme.Panel;
-            _sidebar.AutoScroll = true;
-            _sidebar.Padding = new Padding(8, 8, 8, 8);
-
-            int y = 8;
-            foreach (HubModule m in _modules)
-            {
-                string id = m.ModuleId;
-                Button nb = Theme.MakeButton("[" + m.ModuleIcon + "]  " + m.ModuleTitle, m.ModuleAccent, 174, 42);
-                nb.Location = new Point(8, y);
-                nb.TextAlign = ContentAlignment.MiddleLeft;
-                nb.Padding = new Padding(8, 0, 0, 0);
-                nb.Click += delegate { SwitchTo(id); };
-                _sidebar.Controls.Add(nb);
-                _navBtns[id] = nb;
-                y += 48;
-            }
+            // Bottom Floating Liquid Glass Dock
+            _dockBar = new DoubleBufferedPanel();
+            _dockBar.Dock = DockStyle.Bottom;
+            _dockBar.Height = 84;
+            _dockBar.Visible = _showDock;
+            _dockBar.Paint += PaintDockBar;
+            _dockBar.MouseMove += DockMouseMove;
+            _dockBar.MouseUp += DockMouseUp;
+            _dockBar.MouseLeave += delegate { _dockHover = -1; _dockBar.Invalidate(); };
 
             _contentHost = new Panel();
             _contentHost.Dock = DockStyle.Fill;
             _contentHost.BackColor = Theme.Bg;
 
             this.Controls.Add(_contentHost);
-            this.Controls.Add(_sidebar);
+            this.Controls.Add(_dockBar);
             this.Controls.Add(_topBar);
 
+            LayoutTopBar();
+            LayoutDock();
+
             System.Windows.Forms.Timer t = new System.Windows.Forms.Timer { Interval = 1000 };
-            t.Tick += delegate { _topClock.Text = DateTime.Now.ToString("HH:mm:ss"); };
+            t.Tick += delegate { if (_topBar.Visible) _topBar.Invalidate(); };
             t.Start();
+        }
+
+        private void LayoutTopBar()
+        {
+            int w = Math.Max(640, _topBar.Width);
+            _homeBtnRect = new Rectangle(16, 10, 96, 34);
+            int islW = Math.Min(340, Math.Max(210, w / 3));
+            _islandRect = new Rectangle((w - islW) / 2, 8, islW, 38);
+            _closeBtnRect = new Rectangle(w - 50, 10, 36, 34);
+            _fsBtnRect = new Rectangle(w - 134, 10, 76, 34);
+            _setBtnRect = new Rectangle(w - 224, 10, 82, 34);
+        }
+
+        private void PaintTopBar(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            LayoutTopBar();
+
+            WallpaperManager.DrawSharpWallpaper(g, _topBar);
+            // Subtle translucent top header fade
+            using (LinearGradientBrush tb = new LinearGradientBrush(_topBar.ClientRectangle,
+                Color.FromArgb(95, 8, 14, 28), Color.FromArgb(20, 8, 14, 28), 90f))
+                g.FillRectangle(tb, _topBar.ClientRectangle);
+
+            // Left: Home Back Pill (when inside an app) or Clock pill on Home
+            bool onHome = (_current == null || _current.ModuleId == "home");
+            if (!onHome)
+            {
+                LiquidGlass.DrawGlassSurface(g, _homeBtnRect, 17f, Theme.Accent, _topBar, _topHover == 0, false, true);
+                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    g.DrawString("< Home", new Font("Segoe UI", 9.5f, FontStyle.Bold), Brushes.White, _homeBtnRect, sf);
+            }
+            else
+            {
+                g.DrawString(DateTime.Now.ToString("HH:mm"), new Font("Segoe UI", 12.5f, FontStyle.Bold), Brushes.White, 22, 15);
+                g.DrawString("Surface 2", new Font("Segoe UI", 9.5f), new SolidBrush(Color.FromArgb(200, 226, 232, 240)), 82, 19);
+            }
+
+            // Center: Floating Apple Dynamic Island Liquid Glass Pill
+            Color islAccent = _current != null ? _current.ModuleAccent : Theme.Accent;
+            LiquidGlass.DrawGlassSurface(g, _islandRect, 19f, islAccent, _topBar, _topHover == 1, false, true);
+            string islTitle = _current != null ? _current.ModuleTitle : "Surface2Hub";
+            if (onHome) islTitle = "Surface2Hub  •  iOS 27 Glass";
+            using (SolidBrush dot = new SolidBrush(_pcClient.Connected ? Theme.Green : islAccent))
+                g.FillEllipse(dot, _islandRect.X + 14, _islandRect.Y + 14, 10, 10);
+            using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter })
+                g.DrawString(islTitle, new Font("Segoe UI", 10f, FontStyle.Bold), Brushes.White,
+                    new Rectangle(_islandRect.X + 26, _islandRect.Y, _islandRect.Width - 36, _islandRect.Height), sf);
+
+            // Right: Battery Pill (if room) + Settings + Fullscreen + Close
+            PowerStatus ps = SystemInformation.PowerStatus;
+            if (_topBar.Width >= 900)
+            {
+                string batTxt = ps.BatteryChargeStatus == BatteryChargeStatus.NoSystemBattery
+                    ? "AC"
+                    : string.Format("{0:0}%", ps.BatteryLifePercent * 100f);
+                Rectangle batR = new Rectangle(_setBtnRect.X - 74, 12, 64, 30);
+                LiquidGlass.DrawGlassSurface(g, batR, 15f, Theme.Green, _topBar, false, false, true);
+                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    g.DrawString(batTxt, new Font("Segoe UI", 8.8f, FontStyle.Bold), Brushes.White, batR, sf);
+            }
+
+            LiquidGlass.DrawGlassSurface(g, _setBtnRect, 17f, Theme.Accent2, _topBar, _topHover == 2, false, true);
+            LiquidGlass.DrawGlassSurface(g, _fsBtnRect, 17f, _isFullscreen ? Theme.Green : Theme.Accent, _topBar, _topHover == 3, false, true);
+            LiquidGlass.DrawGlassSurface(g, _closeBtnRect, 17f, Theme.Red, _topBar, _topHover == 4, false, true);
+
+            using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            {
+                g.DrawString("Settings", new Font("Segoe UI", 8.8f, FontStyle.Bold), Brushes.White, _setBtnRect, sf);
+                g.DrawString(_isFullscreen ? "Window" : "Full", new Font("Segoe UI", 8.8f, FontStyle.Bold), Brushes.White, _fsBtnRect, sf);
+                g.DrawString("X", new Font("Segoe UI", 9.5f, FontStyle.Bold), Brushes.White, _closeBtnRect, sf);
+            }
+        }
+
+        private void TopBarMouseMove(object sender, MouseEventArgs e)
+        {
+            int h = -1;
+            if (_homeBtnRect.Contains(e.Location) && (_current == null || _current.ModuleId != "home")) h = 0;
+            else if (_islandRect.Contains(e.Location)) h = 1;
+            else if (_setBtnRect.Contains(e.Location)) h = 2;
+            else if (_fsBtnRect.Contains(e.Location)) h = 3;
+            else if (_closeBtnRect.Contains(e.Location)) h = 4;
+
+            if (h != _topHover)
+            {
+                _topHover = h;
+                _topBar.Cursor = h >= 0 ? Cursors.Hand : Cursors.Default;
+                _topBar.Invalidate();
+            }
+        }
+
+        private void TopBarMouseUp(object sender, MouseEventArgs e)
+        {
+            if (_homeBtnRect.Contains(e.Location) && _current != null && _current.ModuleId != "home")
+                SwitchTo("home");
+            else if (_islandRect.Contains(e.Location))
+                SwitchTo("home");
+            else if (_setBtnRect.Contains(e.Location))
+                SwitchTo("settings");
+            else if (_fsBtnRect.Contains(e.Location))
+                SetFullscreen(!_isFullscreen);
+            else if (_closeBtnRect.Contains(e.Location))
+                this.Close();
+        }
+
+        private void LayoutDock()
+        {
+            _dockRects.Clear();
+            int w = Math.Max(640, _dockBar.Width);
+            int iconSz = 48;
+            int gap = 16;
+            int count = _dockIds.Length;
+            int pillW = count * iconSz + (count - 1) * gap + 36;
+            int pillH = 66;
+            int px = (w - pillW) / 2;
+            int py = 4;
+            _dockPillRect = new Rectangle(px, py, pillW, pillH);
+
+            for (int i = 0; i < count; i++)
+                _dockRects.Add(new Rectangle(px + 18 + i * (iconSz + gap), py + 6, iconSz, iconSz));
+        }
+
+        private void PaintDockBar(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            LayoutDock();
+
+            WallpaperManager.DrawSharpWallpaper(g, _dockBar);
+            LiquidGlass.DrawGlassSurface(g, _dockPillRect, 30f, Theme.Accent, _dockBar, false, false, false);
+
+            for (int i = 0; i < _dockIds.Length && i < _dockRects.Count; i++)
+            {
+                string id = _dockIds[i];
+                HubModule m;
+                if (!_byId.TryGetValue(id, out m)) continue;
+                Rectangle r = _dockRects[i];
+                bool hov = (i == _dockHover);
+                bool active = (_current != null && _current.ModuleId == id);
+                if (hov) { r.Y -= 5; r.Inflate(3, 3); }
+
+                LiquidGlass.DrawAppSquircleIcon(g, r, id, m.ModuleAccent, hov || active);
+                if (active)
+                {
+                    using (SolidBrush dot = new SolidBrush(Color.White))
+                        g.FillEllipse(dot, r.X + r.Width / 2 - 3, _dockPillRect.Bottom - 9, 6, 6);
+                }
+            }
+        }
+
+        private void DockMouseMove(object sender, MouseEventArgs e)
+        {
+            int h = -1;
+            for (int i = 0; i < _dockRects.Count; i++)
+                if (_dockRects[i].Contains(e.Location)) { h = i; break; }
+            if (h != _dockHover)
+            {
+                _dockHover = h;
+                _dockBar.Cursor = h >= 0 ? Cursors.Hand : Cursors.Default;
+                _dockBar.Invalidate();
+            }
+        }
+
+        private void DockMouseUp(object sender, MouseEventArgs e)
+        {
+            for (int i = 0; i < _dockRects.Count && i < _dockIds.Length; i++)
+            {
+                if (_dockRects[i].Contains(e.Location))
+                {
+                    WaveOutEngine.PlayToneAsync(700, 25, 0.14);
+                    SwitchTo(_dockIds[i]);
+                    return;
+                }
+            }
         }
 
         public void SwitchTo(string moduleId)
@@ -162,14 +368,9 @@ namespace Surface2Hub
             _contentHost.Controls.Add(_current);
             _current.Dock = DockStyle.Fill;
             _current.OnActivated();
-            _activeTitle.Text = _current.ModuleTitle;
 
-            foreach (KeyValuePair<string, Button> kv in _navBtns)
-            {
-                bool active = kv.Key == moduleId;
-                kv.Value.BackColor = active ? _byId[kv.Key].ModuleAccent : Theme.Card;
-                kv.Value.ForeColor = active ? Color.White : Theme.Text;
-            }
+            _topBar.Invalidate();
+            _dockBar.Invalidate();
         }
 
         private void OpenFileInHub(string path)
@@ -187,23 +388,43 @@ namespace Surface2Hub
             }
         }
 
-        private void SetFullscreen(bool enable)
+        public void SetFullscreen(bool enable)
         {
             _isFullscreen = enable;
             if (enable)
             {
-                _sidebar.Visible = false;
-                _topBar.Visible = false;
                 this.FormBorderStyle = FormBorderStyle.None;
-                this.WindowState = FormWindowState.Maximized;
+                this.WindowState = FormWindowState.Normal;
+                this.Bounds = Screen.FromControl(this).Bounds;
+                this.TopMost = false;
             }
             else
             {
+                _immersiveContentFs = false;
+                _topBar.Visible = true;
+                _dockBar.Visible = _showDock;
                 this.FormBorderStyle = FormBorderStyle.Sizable;
                 this.WindowState = FormWindowState.Normal;
-                _topBar.Visible = true;
-                _sidebar.Visible = true;
+                this.Size = new Size(1280, 780);
             }
+            WallpaperManager.EnsureSize(this.ClientSize);
+            _topBar.Invalidate();
+            _dockBar.Invalidate();
+        }
+
+        private void SetImmersiveFullscreen(bool enable)
+        {
+            _immersiveContentFs = enable;
+            _topBar.Visible = !enable;
+            _dockBar.Visible = !enable && _showDock;
+            SetFullscreen(enable);
+        }
+
+        private void SetDockVisible(bool show)
+        {
+            _showDock = show;
+            _dockBar.Visible = show && !_immersiveContentFs;
+            _dockBar.Invalidate();
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -214,7 +435,7 @@ namespace Surface2Hub
                 e.Handled = true;
                 return;
             }
-            if (e.KeyCode == Keys.Escape && _isFullscreen)
+            if (e.KeyCode == Keys.Escape && (_isFullscreen || _immersiveContentFs))
             {
                 SetFullscreen(false);
                 e.Handled = true;
@@ -239,7 +460,7 @@ namespace Surface2Hub
         }
 
         /// <summary>
-        /// Built-in headless self-test (--selftest) verifying all emulator cores, WOL packet, and audio/config subsystems.
+        /// Built-in headless self-test (--selftest) verifying emulators, Liquid Glass wallpaper/blur, and startup registry reader.
         /// </summary>
         private static int RunSelfTest()
         {
@@ -262,11 +483,10 @@ namespace Surface2Hub
             if (fps.Framebuffer[100 * 320 + 160] != 0xFFEF4444) return 4;
             checks++;
 
-            // 3. NES core + save/load state with minimal valid NROM cartridge
+            // 3. NES core + save/load state
             byte[] nesRom = new byte[16 + 16384 + 8192];
             nesRom[0] = (byte)'N'; nesRom[1] = (byte)'E'; nesRom[2] = (byte)'S'; nesRom[3] = 0x1A;
             nesRom[4] = 1; nesRom[5] = 1;
-            // Reset vector -> $8000, infinite loop JMP $8000 (4C 00 80)
             nesRom[16 + 0] = 0x4C; nesRom[16 + 1] = 0x00; nesRom[16 + 2] = 0x80;
             nesRom[16 + 0x3FFC] = 0x00; nesRom[16 + 0x3FFD] = 0x80;
             NesCore nes = new NesCore();
@@ -278,8 +498,8 @@ namespace Surface2Hub
 
             // 4. Game Boy core + save/load state
             byte[] gbRom = new byte[32768];
-            gbRom[0x100] = 0x00; // NOP
-            gbRom[0x101] = 0xC3; gbRom[0x102] = 0x00; gbRom[0x103] = 0x01; // JP 0100
+            gbRom[0x100] = 0x00;
+            gbRom[0x101] = 0xC3; gbRom[0x102] = 0x00; gbRom[0x103] = 0x01;
             GameBoyCore gb = new GameBoyCore();
             if (!gb.LoadRom(gbRom, "test.gb")) return 7;
             gb.StepFrame(0, abuf, abuf.Length);
@@ -287,7 +507,42 @@ namespace Surface2Hub
             if (gbst == null || !gb.LoadState(gbst)) return 8;
             checks++;
 
-            Console.WriteLine("Surface2Hub --selftest PASSED (" + checks + "/4 core suites OK)");
+            // 5. Liquid Glass Wallpaper & Frosted Blur engine + Startup reader
+            WallpaperManager.EnsureSize(new Size(640, 360));
+            bool _ = StartupManager.IsStartupEnabled();
+            checks++;
+
+            Console.WriteLine("Surface2Hub v2.0 --selftest PASSED (" + checks + "/5 suites OK)");
+            return 0;
+        }
+
+        private static int RunScreenshotExport(string outDir)
+        {
+            Directory.CreateDirectory(outDir);
+            using (MainForm f = new MainForm())
+            {
+                f.FormBorderStyle = FormBorderStyle.None;
+                f.StartPosition = FormStartPosition.Manual;
+                f.Location = new Point(-3000, -3000);
+                f.Size = new Size(1280, 760);
+                f.Show();
+                f.FormBorderStyle = FormBorderStyle.None;
+                f.Size = new Size(1280, 760);
+                Application.DoEvents();
+
+                string[] views = { "home", "settings", "deck" };
+                foreach (string v in views)
+                {
+                    f.SwitchTo(v);
+                    Application.DoEvents();
+                    using (Bitmap bmp = new Bitmap(f.Width, f.Height))
+                    {
+                        f.DrawToBitmap(bmp, new Rectangle(Point.Empty, f.Size));
+                        bmp.Save(Path.Combine(outDir, "preview_" + v + ".png"), System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                }
+                f.Close();
+            }
             return 0;
         }
 
@@ -296,6 +551,8 @@ namespace Surface2Hub
         {
             if (args != null && args.Length > 0 && args[0] == "--selftest")
                 return RunSelfTest();
+            if (args != null && args.Length > 1 && args[0] == "--screenshot")
+                return RunScreenshotExport(args[1]);
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
