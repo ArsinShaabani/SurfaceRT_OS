@@ -21,6 +21,7 @@ echo Compiling Surface2Hub.exe v3.0 (.NET 4.5 AnyCPU -> iOS 27 Liquid Glass + Ro
     "%DIR%SmsCore.cs" ^
     "%DIR%GenesisCore.cs" ^
     "%DIR%RomMVault.cs" ^
+    "%DIR%RetroExtraDialogs.cs" ^
     "%DIR%RetroConsoleModule.cs" ^
     "%DIR%RemoteAndDeckModules.cs" ^
     "%DIR%CreativeAndDeskModules.cs" ^

@@ -28,6 +28,7 @@ enum emu_view {
     VIEW_PLAY = 0,
     VIEW_ROMS = 1,
     VIEW_SEGA_INFO = 2,
+    VIEW_REMAP = 3,
 };
 
 enum emu_core {
@@ -66,9 +67,23 @@ static int g_rom_sel = 0;
 
 static enum emu_view g_view = VIEW_PLAY;
 static int g_portrait = 1;       /* 1 = True Portrait (game top, gamepad bottom) */
-static int g_fullscreen = 0;     /* 1 = Fullscreen (hides on-screen gamepad) */
+static int g_fullscreen = 0;     /* 1 = Fullscreen (hides on-screen gamepad for USB Pad!) */
 static int g_crt = 1;            /* 1 = Retro CRT scanlines */
-static int g_turbo = 0;          /* 1 = 2X Fast-Forward */
+static int g_speed_idx = 0;      /* 0=1.0x, 1=1.2x, 2=1.5x, 3=2.0x */
+static int g_speed_accum = 0;    /* Fixed-point x10 frame accumulator */
+static const int g_speed_x10[4] = { 10, 12, 15, 20 };
+static const char *g_speed_lbl[4] = { "1.0X", "1.2X", "1.5X", "2.0X" };
+
+/* Custom USB Gamepad & Keyboard Key Mapping (0..7 = UP,DN,LT,RT,A,B,SEL,START) */
+static const char *g_map_names[8] = { "UP", "DOWN", "LEFT", "RIGHT", "BTN A", "BTN B", "SELECT", "START" };
+static const u8 g_map_nes_bit[8] = {
+    NES_BTN_UP, NES_BTN_DOWN, NES_BTN_LEFT, NES_BTN_RIGHT,
+    NES_BTN_A, NES_BTN_B, NES_BTN_SELECT, NES_BTN_START
+};
+static u16 g_map_gp[8] = { GP_UP, GP_DOWN, GP_LEFT, GP_RIGHT, GP_A, GP_B, GP_SELECT, GP_START };
+static u8  g_map_hid[8] = { 0x52, 0x51, 0x50, 0x4F, 0x1D, 0x1B, 0x2B, 0x28 }; /* Arrows, Z, X, Tab, Enter */
+static int g_remap_slot = -1;    /* >= 0 while waiting for key or USB gamepad press */
+
 static u8 g_touch_btns = 0;
 static u8 g_key_btns = 0;
 static u8 g_last_btns = 0;
@@ -401,16 +416,11 @@ static u8 active_buttons_mask(void)
     struct gamepad_state gp;
     input_get_gamepad(&gp);
     if (gp.connected) {
-        if (gp.buttons & GP_UP)     m |= NES_BTN_UP;
-        if (gp.buttons & GP_DOWN)   m |= NES_BTN_DOWN;
-        if (gp.buttons & GP_LEFT)   m |= NES_BTN_LEFT;
-        if (gp.buttons & GP_RIGHT)  m |= NES_BTN_RIGHT;
-        if (gp.buttons & GP_A)      m |= NES_BTN_A;
-        if (gp.buttons & GP_B)      m |= NES_BTN_B;
-        if (gp.buttons & GP_X)      m |= NES_BTN_B;
-        if (gp.buttons & GP_Y)      m |= NES_BTN_A;
-        if (gp.buttons & GP_START)  m |= NES_BTN_START;
-        if (gp.buttons & GP_SELECT) m |= NES_BTN_SELECT;
+        for (int i = 0; i < 8; i++) {
+            if (gp.buttons & g_map_gp[i]) m |= g_map_nes_bit[i];
+        }
+        if (gp.buttons & GP_X) m |= NES_BTN_B;
+        if (gp.buttons & GP_Y) m |= NES_BTN_A;
         if (gp.ly < -40) m |= NES_BTN_UP;
         if (gp.ly >  40) m |= NES_BTN_DOWN;
         if (gp.lx < -40) m |= NES_BTN_LEFT;
@@ -429,15 +439,15 @@ static void draw_portrait_gamepad(u8 btns)
     p_fill_rect(34, 1072, pw - 68, 6,
                 (g_core == CORE_GB) ? FB_RGB(155, 188, 15) : FB_RGB(34, 197, 94));
 
-    /* Row 1 Action Toolbar: ROMS | FULL | ROT | SAVE | LOAD | 2X | HOME */
-    const char *tb[7] = { "ROMS", "FULL", "ROT", "SAVE", "LOAD", g_turbo ? "2X*" : "1X", "HOME" };
+    /* Row 1 Action Toolbar: ROMS | FULL | ROT | SAVE | LOAD | 1.0X-2.0X | HOME */
+    const char *tb[7] = { "ROMS", "FULL", "ROT", "SAVE", "LOAD", g_speed_lbl[g_speed_idx], "HOME" };
     u32 tb_col[7] = {
         FB_RGB(59, 130, 246),
         FB_RGB(16, 185, 129),
         FB_RGB(139, 92, 246),
         FB_RGB(245, 158, 11),
         FB_RGB(6, 182, 212),
-        g_turbo ? FB_RGB(236, 72, 153) : FB_RGB(100, 116, 139),
+        g_speed_idx > 0 ? FB_RGB(236, 72, 153) : FB_RGB(100, 116, 139),
         FB_RGB(239, 68, 68)
     };
     int bw = (pw - 116) / 7;
@@ -536,7 +546,7 @@ static void draw_landscape_gamepad(u8 btns)
                 (btns & NES_BTN_START) ? FB_RGB(34, 197, 94) : FB_RGB(38, 48, 70));
     fb_draw_text(cx + 74, py + 82, "START", FB_RGB(240, 246, 255), 0, 2);
 
-    const char *btns_lbl[7] = { "ROMS", "FULL", "PORT", "SAVE", "LOAD", g_turbo ? "2X*" : "1X", "HOME" };
+    const char *btns_lbl[7] = { "ROMS", "FULL", "PORT", "SAVE", "LOAD", g_speed_lbl[g_speed_idx], "HOME" };
     for (int i = 0; i < 7; i++) {
         u32 bx = cx - 385 + (u32)i * 112u;
         fb_draw_box(bx, py + 220, 102, 54, FB_RGB(56, 189, 248), FB_RGB(28, 38, 58));
@@ -572,9 +582,12 @@ static void draw_rom_browser(void)
     fb_draw_round_card(280, 108, 220, 56, 12, FB_RGB(34, 197, 94), FB_RGB(20, 46, 36), FB_RGB(14, 32, 26));
     fb_draw_text(324, 128, "RESCAN /ROMS", FB_RGB(235, 255, 245), 0, 2);
 
+    fb_draw_round_card(520, 108, 240, 56, 12, FB_RGB(245, 158, 11), FB_RGB(48, 36, 16), FB_RGB(32, 24, 12));
+    fb_draw_text(552, 128, "MAP GAMEPAD", FB_RGB(255, 245, 220), 0, 2);
+
     char hdr[96];
     snprintf(hdr, sizeof(hdr), "Found %d ROM(s) in /ROMS", g_rom_count);
-    fb_draw_text(540, 128, hdr, FB_RGB(148, 163, 184), 0, 2);
+    fb_draw_text(790, 128, hdr, FB_RGB(148, 163, 184), 0, 2);
 
     int max_show = (int)((h - 260) / 72);
     if (max_show > g_rom_count) max_show = g_rom_count;
@@ -630,6 +643,39 @@ static void draw_sega_info_view(void)
     fb_draw_round_card(120, 520, 280, 64, 14, FB_RGB(56, 189, 248),
                        FB_RGB(26, 48, 82), FB_RGB(18, 34, 60));
     fb_draw_text(154, 542, "< BACK TO /ROMS", FB_RGB(255, 255, 255), 0, 2);
+}
+
+static void draw_remap_view(void)
+{
+    u32 w = fb_width();
+    ui_draw_app_chrome("USB GAMEPAD & KEYBOARD KEY MAPPER",
+                       "Tap any button row below, then press your USB Gamepad button or Keyboard key!",
+                       FB_RGB(245, 158, 11),
+                       "Gamepad L = Fullscreen | R = Rotate | T = Speed (1.0x/1.2x/1.5x/2.0x)");
+
+    fb_draw_round_card(40, 108, 220, 54, 12, FB_RGB(56, 189, 248), FB_RGB(24, 38, 62), FB_RGB(16, 26, 46));
+    fb_draw_text(74, 126, "< BACK", FB_RGB(235, 245, 255), 0, 2);
+
+    fb_draw_round_card(280, 108, 260, 54, 12, FB_RGB(239, 68, 68), FB_RGB(56, 24, 28), FB_RGB(38, 16, 20));
+    fb_draw_text(308, 126, "RESET DEFAULTS", FB_RGB(255, 235, 235), 0, 2);
+
+    for (int i = 0; i < 8; i++) {
+        u32 ry = 186 + (u32)i * 76;
+        int wait = (g_remap_slot == i);
+        fb_draw_round_card(40, ry, w - 80, 64, 12,
+                           wait ? FB_RGB(250, 204, 21) : FB_RGB(56, 74, 108),
+                           wait ? FB_RGB(56, 44, 16) : FB_RGB(20, 28, 44),
+                           wait ? FB_RGB(38, 30, 12) : FB_RGB(14, 20, 32));
+        fb_draw_text(68, ry + 22, g_map_names[i], FB_RGB(245, 250, 255), 0, 2);
+        char info[96];
+        if (wait) {
+            snprintf(info, sizeof(info), ">>> PRESS USB GAMEPAD BUTTON OR KEYBOARD KEY NOW... <<<");
+            fb_draw_text(280, ry + 22, info, FB_RGB(250, 204, 21), 0, 2);
+        } else {
+            snprintf(info, sizeof(info), "USB PAD MASK: 0x%04X    |    HID KEY: 0x%02X", g_map_gp[i], g_map_hid[i]);
+            fb_draw_text(280, ry + 22, info, FB_RGB(148, 210, 255), 0, 2);
+        }
+    }
 }
 
 /* ---------------- Main Frame Draw ---------------- */
@@ -723,6 +769,7 @@ static void emu_on_draw(void)
 {
     if (g_view == VIEW_ROMS) draw_rom_browser();
     else if (g_view == VIEW_SEGA_INFO) draw_sega_info_view();
+    else if (g_view == VIEW_REMAP) draw_remap_view();
     else draw_play_frame(1);
     g_bg_dirty = 0;
 }
@@ -738,8 +785,16 @@ static void emu_on_tick(u32 now_ms)
     input_get_gamepad(&gp);
     if (gp.connected) {
         u16 rising = (u16)(gp.buttons & ~g_last_gp_raw);
+        if (g_view == VIEW_REMAP && g_remap_slot >= 0 && rising != 0) {
+            g_map_gp[g_remap_slot] = rising;
+            g_remap_slot = -1;
+            audio_play_sfx(SFX_POWERUP);
+            app_request_redraw();
+            g_last_gp_raw = gp.buttons;
+            return;
+        }
         if (rising & GP_L) { g_fullscreen = !g_fullscreen; g_bg_dirty = 1; app_request_redraw(); }
-        if (rising & GP_R) { g_portrait = !g_portrait; g_bg_dirty = 1; app_request_redraw(); }
+        if (rising & GP_R) { g_speed_idx = (g_speed_idx + 1) % 4; g_bg_dirty = 1; show_toast(g_speed_lbl[g_speed_idx], now_ms); app_request_redraw(); }
         g_last_gp_raw = gp.buttons;
     }
 
@@ -748,7 +803,12 @@ static void emu_on_tick(u32 now_ms)
     g_last_frame_ms = now_ms;
 
     u8 btns = active_buttons_mask();
-    int steps = g_turbo ? 2 : 1;
+    g_speed_accum += g_speed_x10[g_speed_idx];
+    int steps = 0;
+    while (g_speed_accum >= 10 && steps < 3) {
+        g_speed_accum -= 10;
+        steps++;
+    }
     for (int s = 0; s < steps; s++) {
         if (g_core == CORE_NES && g_nes.loaded) {
             nes_set_buttons(&g_nes, btns);
@@ -781,7 +841,7 @@ static void handle_toolbar_btn(int idx)
     else if (idx == 2) { g_portrait = !g_portrait; }
     else if (idx == 3) { emu_save_state(g_last_frame_ms); }
     else if (idx == 4) { emu_load_state(g_last_frame_ms); }
-    else if (idx == 5) { g_turbo = !g_turbo; }
+    else if (idx == 5) { g_speed_idx = (g_speed_idx + 1) % 4; show_toast(g_speed_lbl[g_speed_idx], g_last_frame_ms); }
     else if (idx == 6) { app_return_home(); return; }
     g_bg_dirty = 1;
     app_request_redraw();
@@ -870,9 +930,25 @@ static void emu_on_touch(u16 x, u16 y, int pressed, u8 gesture)
         if (!pressed) return;
         if (ui_hit_rect(x, y, 40, 108, 220, 56)) { g_view = VIEW_PLAY; g_bg_dirty = 1; app_request_redraw(); return; }
         if (ui_hit_rect(x, y, 280, 108, 220, 56)) { scan_roms_dir(); audio_play_sfx(SFX_SELECT); app_request_redraw(); return; }
+        if (ui_hit_rect(x, y, 520, 108, 240, 56)) { g_remap_slot = -1; g_view = VIEW_REMAP; audio_play_sfx(SFX_SELECT); app_request_redraw(); return; }
         if (y >= 190) {
             int idx = (int)((y - 190) / 72);
             if (idx >= 0 && idx < g_rom_count) { g_rom_sel = idx; app_emu_load_rom_file(g_roms[idx].path); }
+        }
+        return;
+    }
+    if (g_view == VIEW_REMAP) {
+        if (!pressed) return;
+        if (ui_hit_rect(x, y, 40, 108, 220, 54)) { g_remap_slot = -1; g_view = VIEW_PLAY; g_bg_dirty = 1; app_request_redraw(); return; }
+        if (ui_hit_rect(x, y, 280, 108, 260, 54)) {
+            static const u16 def_gp[8] = { GP_UP, GP_DOWN, GP_LEFT, GP_RIGHT, GP_A, GP_B, GP_SELECT, GP_START };
+            static const u8 def_hid[8] = { 0x52, 0x51, 0x50, 0x4F, 0x1D, 0x1B, 0x2B, 0x28 };
+            for (int i = 0; i < 8; i++) { g_map_gp[i] = def_gp[i]; g_map_hid[i] = def_hid[i]; }
+            g_remap_slot = -1; audio_play_sfx(SFX_SELECT); app_request_redraw(); return;
+        }
+        if (y >= 186) {
+            int idx = (int)((y - 186) / 76);
+            if (idx >= 0 && idx < 8) { g_remap_slot = idx; audio_play_sfx(SFX_SELECT); app_request_redraw(); }
         }
         return;
     }
@@ -891,15 +967,26 @@ static void emu_on_touch(u16 x, u16 y, int pressed, u8 gesture)
 static void emu_on_key(u8 hid_code, u8 mods, char ch, int pressed)
 {
     (void)mods;
+    if (g_view == VIEW_REMAP && g_remap_slot >= 0 && pressed && hid_code != 0) {
+        g_map_hid[g_remap_slot] = hid_code;
+        g_remap_slot = -1;
+        audio_play_sfx(SFX_POWERUP);
+        app_request_redraw();
+        return;
+    }
+
     u8 bit = 0;
-    if (hid_code == 0x52 || ch == 'w' || ch == 'W') bit = NES_BTN_UP;
-    else if (hid_code == 0x51 || ch == 's' || ch == 'S') bit = NES_BTN_DOWN;
-    else if (hid_code == 0x50 || ch == 'a' || ch == 'A') bit = NES_BTN_LEFT;
-    else if (hid_code == 0x4F || ch == 'd' || ch == 'D') bit = NES_BTN_RIGHT;
-    else if (ch == 'z' || ch == 'Z' || ch == 'j' || ch == 'J' || ch == ' ') bit = NES_BTN_A;
-    else if (ch == 'x' || ch == 'X' || ch == 'k' || ch == 'K') bit = NES_BTN_B;
-    else if (hid_code == 0x28) bit = NES_BTN_START;
-    else if (hid_code == 0x2B) bit = NES_BTN_SELECT;
+    for (int i = 0; i < 8; i++) {
+        if (hid_code != 0 && hid_code == g_map_hid[i]) { bit = g_map_nes_bit[i]; break; }
+    }
+    if (!bit) {
+        if (ch == 'w' || ch == 'W') bit = NES_BTN_UP;
+        else if (ch == 's' || ch == 'S') bit = NES_BTN_DOWN;
+        else if (ch == 'a' || ch == 'A') bit = NES_BTN_LEFT;
+        else if (ch == 'd' || ch == 'D') bit = NES_BTN_RIGHT;
+        else if (ch == 'j' || ch == 'J' || ch == ' ') bit = NES_BTN_A;
+        else if (ch == 'k' || ch == 'K') bit = NES_BTN_B;
+    }
 
     if (bit) {
         if (pressed) g_key_btns |= bit;
@@ -913,7 +1000,11 @@ static void emu_on_key(u8 hid_code, u8 mods, char ch, int pressed)
         if (g_core == CORE_GB) g_gb.palette_mode = (u8)((g_gb.palette_mode + 1u) % 3u);
         else g_crt = !g_crt;
         g_bg_dirty = 1; app_request_redraw();
-    } else if (ch == 't' || ch == 'T') { g_turbo = !g_turbo; g_bg_dirty = 1; app_request_redraw(); }
+    } else if (ch == 't' || ch == 'T') {
+        g_speed_idx = (g_speed_idx + 1) % 4;
+        show_toast(g_speed_lbl[g_speed_idx], g_last_frame_ms);
+        g_bg_dirty = 1; app_request_redraw();
+    }
     else if (hid_code == 0x3E) { emu_save_state(g_last_frame_ms); } /* F5 */
     else if (hid_code == 0x40) { emu_load_state(g_last_frame_ms); } /* F7 */
     else if (ch == 'm' || ch == 'M') {

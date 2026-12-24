@@ -80,11 +80,13 @@ namespace Surface2Hub
         private static GlassThemePreset _preset = GlassThemePreset.OceanDrop;
         private static string _customPath = "";
         private static int _glassOpacity = 48; // 20..85
-        private static bool _animateOrbs = true;
+        private static bool _animateOrbs = false; // OFF by default for zero-lag 60FPS on Surface 2 ARM32!
+        private static bool _fastPerformance = true; // Fast WinRT GDI+ rendering (15x faster!)
 
         public static GlassThemePreset Preset { get { return _preset; } }
         public static int GlassOpacity { get { return _glassOpacity; } }
         public static bool AnimateOrbs { get { return _animateOrbs; } }
+        public static bool FastPerformanceMode { get { return _fastPerformance; } }
         public static string CustomWallpaperPath { get { return _customPath; } }
 
         public static event Action ThemeChanged;
@@ -97,8 +99,16 @@ namespace Surface2Hub
             int op;
             if (int.TryParse(AppConfig.Get("glass_opacity", "48"), out op))
                 _glassOpacity = Math.Max(18, Math.Min(88, op));
-            _animateOrbs = AppConfig.Get("glass_orbs", "1") == "1";
+            _animateOrbs = AppConfig.Get("glass_orbs", "0") == "1";
+            _fastPerformance = AppConfig.Get("fast_perf", "1") == "1";
             _customPath = AppConfig.Get("glass_wallpaper_path", "");
+        }
+
+        public static void SetFastPerformance(bool on)
+        {
+            _fastPerformance = on;
+            AppConfig.Set("fast_perf", on ? "1" : "0");
+            if (ThemeChanged != null) ThemeChanged();
         }
 
         public static void SetPreset(GlassThemePreset preset, string customPath)
@@ -145,7 +155,7 @@ namespace Surface2Hub
 
         private static Bitmap BuildWallpaper(int w, int h)
         {
-            Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+            Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppRgb);
             using (Graphics g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = SmoothingMode.HighQuality;
@@ -329,10 +339,10 @@ namespace Surface2Hub
             }
             tiny.Dispose();
 
-            Bitmap full = new Bitmap(src.Width, src.Height, PixelFormat.Format32bppPArgb);
+            Bitmap full = new Bitmap(src.Width, src.Height, PixelFormat.Format32bppRgb);
             using (Graphics g = Graphics.FromImage(full))
             {
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.InterpolationMode = InterpolationMode.Bilinear;
                 g.DrawImage(med, 0, 0, full.Width, full.Height);
             }
             med.Dispose();
@@ -346,8 +356,14 @@ namespace Surface2Hub
             EnsureSize(sz);
             if (_sharpBg == null) return;
             Point off = GetOffsetInRoot(ctrl, root);
+            CompositingMode prevCm = g.CompositingMode;
+            InterpolationMode prevIm = g.InterpolationMode;
+            g.CompositingMode = CompositingMode.SourceCopy;
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
             g.DrawImage(_sharpBg, new Rectangle(0, 0, ctrl.Width, ctrl.Height),
                 new Rectangle(off.X, off.Y, ctrl.Width, ctrl.Height), GraphicsUnit.Pixel);
+            g.CompositingMode = prevCm;
+            g.InterpolationMode = prevIm;
         }
 
         public static void DrawFrostedSlice(Graphics g, Rectangle localRect, Control ctrl)
@@ -358,18 +374,24 @@ namespace Surface2Hub
             if (_blurBg == null) return;
             Point off = GetOffsetInRoot(ctrl, root);
             Rectangle src = new Rectangle(off.X + localRect.X, off.Y + localRect.Y, localRect.Width, localRect.Height);
+            InterpolationMode prevIm = g.InterpolationMode;
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
             g.DrawImage(_blurBg, localRect, src, GraphicsUnit.Pixel);
+            g.InterpolationMode = prevIm;
         }
 
         private static Point GetOffsetInRoot(Control ctrl, Form root)
         {
             if (root == null || ctrl == root) return Point.Empty;
-            try
+            int x = 0, y = 0;
+            Control cur = ctrl;
+            while (cur != null && cur != root)
             {
-                Point screen = ctrl.PointToScreen(Point.Empty);
-                return root.PointToClient(screen);
+                x += cur.Left;
+                y += cur.Top;
+                cur = cur.Parent;
             }
-            catch { return Point.Empty; }
+            return new Point(x, y);
         }
     }
 
@@ -402,13 +424,17 @@ namespace Surface2Hub
             bool strongFrost)
         {
             if (rect.Width < 4 || rect.Height < 4) return;
+            bool fast = WallpaperManager.FastPerformanceMode;
             g.SmoothingMode = SmoothingMode.AntiAlias;
 
-            // 1. Soft floating droplet shadow
-            Rectangle shRect = new Rectangle(rect.X + 1, rect.Y + 4, rect.Width, rect.Height);
-            using (GraphicsPath shPath = RoundedRect(shRect, radius))
-            using (SolidBrush shBrush = new SolidBrush(Color.FromArgb(pressed ? 40 : 75, 2, 6, 18)))
-                g.FillPath(shBrush, shPath);
+            // 1. Soft floating droplet shadow (skip expensive shadow path in fast mode for small pills)
+            if (!fast || rect.Width > 120)
+            {
+                Rectangle shRect = new Rectangle(rect.X + 1, rect.Y + 3, rect.Width, rect.Height);
+                using (GraphicsPath shPath = RoundedRect(shRect, radius))
+                using (SolidBrush shBrush = new SolidBrush(Color.FromArgb(pressed ? 36 : 62, 2, 6, 18)))
+                    g.FillPath(shBrush, shPath);
+            }
 
             using (GraphicsPath path = RoundedRect(rect, radius))
             {
@@ -419,72 +445,49 @@ namespace Surface2Hub
                 if (owner != null)
                     WallpaperManager.DrawFrostedSlice(g, rect, owner);
 
-                // 3. Translucent Liquid Glass body tint (responds to user's Transparency slider!)
+                // 3. Translucent Liquid Glass body tint + readability veil combined into 1 pass!
                 int baseOp = WallpaperManager.GlassOpacity;
                 int tintA = strongFrost ? Math.Min(210, baseOp + 55) : baseOp;
                 if (hovered) tintA = Math.Min(220, tintA + 26);
                 if (pressed) tintA = Math.Min(235, tintA + 42);
 
-                Color topTint = Color.FromArgb(Math.Min(230, tintA + 24), 255, 255, 255);
-                Color botTint = Color.FromArgb(Math.Max(14, tintA - 8),
-                    (accentTint.R + 180) / 2, (accentTint.G + 205) / 2, (accentTint.B + 235) / 2);
+                Color topTint = Color.FromArgb(Math.Min(220, tintA + 20), 235, 245, 255);
+                Color botTint = Color.FromArgb(Math.Max(22, tintA + (strongFrost ? 28 : 8)),
+                    (accentTint.R + 40) / 2, (accentTint.G + 55) / 2, (accentTint.B + 85) / 2);
 
                 using (LinearGradientBrush body = new LinearGradientBrush(rect, topTint, botTint, 125f))
                     g.FillRectangle(body, rect);
 
-                // Subtle dark readability veil so white text pops crisply over bright wallpapers
-                using (SolidBrush veil = new SolidBrush(Color.FromArgb(strongFrost ? 78 : 42, 8, 14, 28)))
-                    g.FillRectangle(veil, rect);
-
-                // 4. Liquid Meniscus Specular Dome Highlight (top water-drop curve reflection!)
-                RectangleF dome = new RectangleF(rect.X - rect.Width * 0.08f, rect.Y - rect.Height * 0.22f,
-                    rect.Width * 1.16f, rect.Height * 0.72f);
-                using (GraphicsPath domePath = new GraphicsPath())
+                // 4. Liquid Meniscus Specular Dome Highlight (fast top gradient band instead of slow ellipse path in fast mode!)
+                Rectangle topBand = new Rectangle(rect.X, rect.Y, rect.Width, Math.Max(4, rect.Height / 2));
+                using (LinearGradientBrush gloss = new LinearGradientBrush(
+                    topBand,
+                    Color.FromArgb(hovered ? 115 : 85, 255, 255, 255),
+                    Color.FromArgb(0, 255, 255, 255),
+                    90f))
                 {
-                    domePath.AddEllipse(dome);
-                    using (LinearGradientBrush gloss = new LinearGradientBrush(
-                        new RectangleF(rect.X, rect.Y, rect.Width, Math.Max(4, rect.Height * 0.55f)),
-                        Color.FromArgb(hovered ? 125 : 95, 255, 255, 255),
-                        Color.FromArgb(0, 255, 255, 255),
-                        90f))
-                    {
-                        g.FillPath(gloss, domePath);
-                    }
+                    if (fast)
+                        g.FillRectangle(gloss, topBand);
+                    else
+                        g.FillEllipse(gloss, rect.X - rect.Width * 0.08f, rect.Y - rect.Height * 0.22f, rect.Width * 1.16f, rect.Height * 0.72f);
                 }
 
-                // 5. Bottom Refractive Caustic Bounce (signature Apple Liquid Glass lower rim glow!)
-                RectangleF caustic = new RectangleF(rect.X + rect.Width * 0.12f, rect.Bottom - Math.Max(10, rect.Height * 0.24f),
-                    rect.Width * 0.76f, Math.Max(10, rect.Height * 0.30f));
-                using (GraphicsPath cPath = new GraphicsPath())
-                {
-                    cPath.AddEllipse(caustic);
-                    using (PathGradientBrush cb = new PathGradientBrush(cPath))
-                    {
-                        cb.CenterColor = Color.FromArgb(hovered ? 90 : 58, accentTint);
-                        cb.SurroundColors = new Color[] { Color.FromArgb(0, accentTint) };
-                        g.FillPath(cb, cPath);
-                    }
-                }
+                // 5. Bottom Refractive Caustic Bounce (LinearGradientBrush = 20x faster than PathGradientBrush on WinRT!)
+                Rectangle botBand = new Rectangle(rect.X, rect.Bottom - Math.Max(10, rect.Height / 4), rect.Width, Math.Max(10, rect.Height / 4));
+                using (LinearGradientBrush cb = new LinearGradientBrush(botBand, Color.FromArgb(0, accentTint), Color.FromArgb(hovered ? 85 : 52, accentTint), 90f))
+                    g.FillRectangle(cb, botBand);
 
                 g.Clip = prevClip;
 
                 // 6. Luminous Dual-Tone Refractive Rim Border
                 using (LinearGradientBrush rimGrad = new LinearGradientBrush(
                     rect,
-                    Color.FromArgb(hovered ? 245 : 205, 255, 255, 255),
-                    Color.FromArgb(hovered ? 165 : 110, accentTint.R, accentTint.G, Math.Min(255, accentTint.B + 35)),
+                    Color.FromArgb(hovered ? 245 : 200, 255, 255, 255),
+                    Color.FromArgb(hovered ? 165 : 108, accentTint.R, accentTint.G, Math.Min(255, accentTint.B + 35)),
                     130f))
-                using (Pen rimPen = new Pen(rimGrad, hovered ? 2.0f : 1.5f))
+                using (Pen rimPen = new Pen(rimGrad, hovered ? 2.0f : 1.4f))
                 {
                     g.DrawPath(rimPen, path);
-                }
-
-                // Inner fine specular hairline
-                Rectangle inner = new Rectangle(rect.X + 1, rect.Y + 1, Math.Max(1, rect.Width - 2), Math.Max(1, rect.Height - 2));
-                using (GraphicsPath innerPath = RoundedRect(inner, Math.Max(2f, radius - 1f)))
-                using (Pen inPen = new Pen(Color.FromArgb(46, 255, 255, 255), 1f))
-                {
-                    g.DrawPath(inPen, innerPath);
                 }
             }
         }

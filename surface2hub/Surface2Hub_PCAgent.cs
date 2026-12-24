@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Net;
@@ -15,8 +17,13 @@ namespace Surface2HubPCAgent
 {
     internal static class Native
     {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int X; public int Y; }
+
         [DllImport("user32.dll")]
         public static extern bool SetCursorPos(int X, int Y);
+        [DllImport("user32.dll")]
+        public static extern bool GetCursorPos(out POINT lpPoint);
         [DllImport("user32.dll")]
         public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
         [DllImport("user32.dll")]
@@ -62,52 +69,135 @@ namespace Surface2HubPCAgent
         }
     }
 
+    public class MonitorChoice
+    {
+        public int Index; // 0..N-1 for specific screen, -1 for All Monitors Virtual Desktop
+        public string Label;
+        public Rectangle Bounds;
+        public override string ToString() { return Label; }
+    }
+
     public class AgentForm : Form
     {
         private TextBox _log;
         private TextBox _portBox;
+        private ComboBox _monBox;
+        private ComboBox _presetBox;
         private Button _toggleBtn;
         private Label _ipLbl;
         private TcpListener _listener;
         private volatile bool _running;
         private PerformanceCounter _cpuCounter;
 
+        // Shared monitor selection (thread-safe!)
+        private readonly object _monLock = new object();
+        private List<MonitorChoice> _monitors = new List<MonitorChoice>();
+        private volatile int _selectedMonitorIdx = -99; // auto-picks Primary monitor on first scan, -1 = All
+        private volatile int _presetFps = 35;
+        private volatile int _presetQuality = 68;
+        private volatile int _presetMaxW = 1280;
+
         public AgentForm()
         {
-            this.Text = "Surface2Hub PC Companion Agent";
-            this.Size = new Size(560, 400);
+            this.Text = "Surface2Hub PC Agent v3.0 — Multi-Monitor Streamer & Remote";
+            this.Size = new Size(640, 440);
+            this.MinimumSize = new Size(580, 380);
             this.BackColor = Color.FromArgb(14, 17, 24);
             this.ForeColor = Color.FromArgb(241, 245, 249);
             this.StartPosition = FormStartPosition.CenterScreen;
 
             Panel top = new Panel();
             top.Dock = DockStyle.Top;
-            top.Height = 96;
+            top.Height = 142;
             top.BackColor = Color.FromArgb(22, 27, 38);
             top.Padding = new Padding(12);
 
             _ipLbl = new Label();
-            _ipLbl.Text = "Your PC IP(s): " + GetLocalIPs() + "   |   Enter this IP in Surface2Hub.exe";
+            _ipLbl.Text = "PC IP: " + GetLocalIPs() + "   |   Enter this IP in Surface2Hub.exe";
             _ipLbl.Font = new Font("Segoe UI", 10.5f, FontStyle.Bold);
             _ipLbl.ForeColor = Color.FromArgb(56, 189, 248);
             _ipLbl.Location = new Point(12, 10);
             _ipLbl.AutoSize = true;
 
-            Label pl = new Label { Text = "TCP Port:", Location = new Point(12, 50), AutoSize = true };
-            _portBox = new TextBox { Text = "8765", Location = new Point(80, 47), Width = 70, BackColor = Color.FromArgb(14, 17, 24), ForeColor = Color.White };
+            // Row 1: Port + Start/Stop
+            Label pl = new Label { Text = "TCP Port:", Location = new Point(12, 46), AutoSize = true };
+            _portBox = new TextBox { Text = "8765", Location = new Point(82, 43), Width = 68, BackColor = Color.FromArgb(14, 17, 24), ForeColor = Color.White };
 
             _toggleBtn = new Button
             {
                 Text = "Stop Agent",
-                Location = new Point(165, 44),
-                Size = new Size(130, 30),
+                Location = new Point(162, 40),
+                Size = new Size(124, 28),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(239, 68, 68),
                 ForeColor = Color.White
             };
             _toggleBtn.Click += delegate { if (_running) StopServer(); else StartServer(); };
 
-            top.Controls.AddRange(new Control[] { _ipLbl, pl, _portBox, _toggleBtn });
+            Label prLbl = new Label { Text = "Quality:", Location = new Point(304, 46), AutoSize = true };
+            _presetBox = new ComboBox
+            {
+                Location = new Point(362, 43),
+                Width = 240,
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = Color.FromArgb(14, 17, 24),
+                ForeColor = Color.White
+            };
+            _presetBox.Items.AddRange(new object[] {
+                "Smooth Gaming (45 FPS • 1024px • Q60)",
+                "Balanced Desktop (35 FPS • 1280px • Q68)",
+                "Crisp HD Text (24 FPS • 1600px • Q78)"
+            });
+            _presetBox.SelectedIndex = 1;
+            _presetBox.SelectedIndexChanged += delegate
+            {
+                if (_presetBox.SelectedIndex == 0) { _presetFps = 45; _presetMaxW = 1024; _presetQuality = 60; }
+                else if (_presetBox.SelectedIndex == 2) { _presetFps = 24; _presetMaxW = 1600; _presetQuality = 78; }
+                else { _presetFps = 35; _presetMaxW = 1280; _presetQuality = 68; }
+                Log("Stream preset updated -> " + _presetBox.SelectedItem);
+            };
+
+            // Row 2: Multi-Monitor / Multi-Desktop Selector
+            Label ml = new Label { Text = "Share Monitor:", Location = new Point(12, 86), AutoSize = true, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), ForeColor = Color.FromArgb(56, 189, 248) };
+            _monBox = new ComboBox
+            {
+                Location = new Point(122, 83),
+                Width = 372,
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = Color.FromArgb(14, 17, 24),
+                ForeColor = Color.White
+            };
+            _monBox.SelectedIndexChanged += delegate
+            {
+                MonitorChoice mc = _monBox.SelectedItem as MonitorChoice;
+                if (mc != null)
+                {
+                    _selectedMonitorIdx = mc.Index;
+                    Log("Active shared display -> " + mc.Label);
+                }
+            };
+
+            Button refMonBtn = new Button
+            {
+                Text = "Refresh Displays",
+                Location = new Point(502, 81),
+                Size = new Size(106, 28),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(56, 189, 248),
+                ForeColor = Color.Black
+            };
+            refMonBtn.Click += delegate { RefreshMonitors(); };
+
+            Label tip = new Label
+            {
+                Text = "Tip: You can also switch monitors remotely directly from Surface2Hub -> 2nd Monitor!",
+                Location = new Point(12, 116),
+                AutoSize = true,
+                ForeColor = Color.FromArgb(148, 163, 184),
+                Font = new Font("Segoe UI", 8.5f)
+            };
+
+            top.Controls.AddRange(new Control[] { _ipLbl, pl, _portBox, _toggleBtn, prLbl, _presetBox, ml, _monBox, refMonBtn, tip });
 
             _log = new TextBox
             {
@@ -123,9 +213,95 @@ namespace Surface2HubPCAgent
             this.Controls.Add(_log);
             this.Controls.Add(top);
 
+            RefreshMonitors();
+
             try { _cpuCounter = new PerformanceCounter("Processor", "% Processor Time", "_Total"); _cpuCounter.NextValue(); } catch { }
             this.Load += delegate { StartServer(); };
             this.FormClosing += delegate { StopServer(); };
+        }
+
+        private void RefreshMonitors()
+        {
+            List<MonitorChoice> list = new List<MonitorChoice>();
+            Screen[] screens = Screen.AllScreens;
+            int primaryIdx = 0;
+            for (int i = 0; i < screens.Length; i++)
+            {
+                Screen s = screens[i];
+                if (s.Primary) primaryIdx = i;
+                string lbl = string.Format("Monitor {0}: {1}x{2} @ ({3},{4}){5}",
+                    i + 1, s.Bounds.Width, s.Bounds.Height, s.Bounds.X, s.Bounds.Y, s.Primary ? " [Primary]" : "");
+                list.Add(new MonitorChoice { Index = i, Label = lbl, Bounds = s.Bounds });
+            }
+            if (screens.Length > 1)
+            {
+                Rectangle vs = SystemInformation.VirtualScreen;
+                list.Add(new MonitorChoice
+                {
+                    Index = -1,
+                    Label = string.Format("All Monitors Combined ({0}x{1})", vs.Width, vs.Height),
+                    Bounds = vs
+                });
+            }
+
+            lock (_monLock) { _monitors = list; }
+
+            if (_monBox != null && !_monBox.IsDisposed)
+            {
+                int prev = _selectedMonitorIdx;
+                _monBox.Items.Clear();
+                foreach (MonitorChoice mc in list) _monBox.Items.Add(mc);
+                int sel = primaryIdx;
+                for (int i = 0; i < list.Count; i++)
+                    if (list[i].Index == prev) { sel = i; break; }
+                if (_monBox.Items.Count > 0) _monBox.SelectedIndex = Math.Min(sel, _monBox.Items.Count - 1);
+            }
+            Log("Detected " + screens.Length + " monitor(s).");
+        }
+
+        private Rectangle GetActiveMonitorBounds()
+        {
+            int idx = _selectedMonitorIdx;
+            lock (_monLock)
+            {
+                foreach (MonitorChoice mc in _monitors)
+                    if (mc.Index == idx) return mc.Bounds;
+                if (_monitors.Count > 0) return _monitors[0].Bounds;
+            }
+            return Screen.PrimaryScreen.Bounds;
+        }
+
+        private string SerializeMonitors()
+        {
+            StringBuilder sb = new StringBuilder();
+            lock (_monLock)
+            {
+                foreach (MonitorChoice mc in _monitors)
+                    sb.Append(mc.Index).Append('|').Append(mc.Label).Append('\n');
+            }
+            sb.Append("ACTIVE|").Append(_selectedMonitorIdx);
+            return sb.ToString();
+        }
+
+        private void SelectMonitorFromRemote(int idx)
+        {
+            _selectedMonitorIdx = idx;
+            try
+            {
+                this.BeginInvoke((Action)delegate
+                {
+                    for (int i = 0; i < _monBox.Items.Count; i++)
+                    {
+                        MonitorChoice mc = _monBox.Items[i] as MonitorChoice;
+                        if (mc != null && mc.Index == idx)
+                        {
+                            _monBox.SelectedIndex = i;
+                            break;
+                        }
+                    }
+                });
+            }
+            catch { }
         }
 
         private void Log(string msg)
@@ -210,8 +386,8 @@ namespace Surface2HubPCAgent
             using (TcpClient client = (TcpClient)state)
             {
                 bool streaming = false;
-                int quality = 70;
-                int maxWidth = 1280;
+                int quality = _presetQuality;
+                int maxWidth = _presetMaxW;
                 bool alive = true;
                 object txLock = new object();
 
@@ -222,48 +398,90 @@ namespace Surface2HubPCAgent
                     BinaryWriter bw = new BinaryWriter(ns, Encoding.UTF8);
                     ImageCodecInfo jpgEnc = GetJpegEncoder();
 
-                    // Frame streamer thread
+                    // Send available monitors immediately upon connect!
+                    SendMonitorsPacket(bw, txLock);
+
+                    // Zero-allocation reusable buffer frame streamer thread
                     Thread streamThread = new Thread(delegate()
                     {
-                        while (alive && _running)
+                        Bitmap full = null;
+                        Graphics gFull = null;
+                        Bitmap scaled = null;
+                        Graphics gScaled = null;
+                        int lastBw = 0, lastBh = 0, lastTw = 0, lastTh = 0;
+                        MemoryStream ms = new MemoryStream(128 * 1024);
+                        EncoderParameters ep = new EncoderParameters(1);
+                        Stopwatch sw = new Stopwatch();
+
+                        try
                         {
-                            if (!streaming) { Thread.Sleep(40); continue; }
-                            try
+                            while (alive && _running)
                             {
-                                Rectangle b = Screen.PrimaryScreen.Bounds;
-                                int tw = Math.Min(maxWidth, b.Width);
-                                int th = (int)((long)b.Height * tw / Math.Max(1, b.Width));
-                                using (Bitmap full = new Bitmap(b.Width, b.Height, PixelFormat.Format24bppRgb))
+                                if (!streaming) { Thread.Sleep(35); continue; }
+                                sw.Restart();
+                                try
                                 {
-                                    using (Graphics g = Graphics.FromImage(full))
-                                        g.CopyFromScreen(b.Location, Point.Empty, b.Size);
-                                    using (Bitmap scaled = new Bitmap(tw, th, PixelFormat.Format24bppRgb))
+                                    Rectangle b = GetActiveMonitorBounds();
+                                    int q = Math.Max(30, Math.Min(95, quality > 0 ? quality : _presetQuality));
+                                    int mw = maxWidth > 0 ? maxWidth : _presetMaxW;
+                                    int tw = Math.Min(mw, Math.Max(160, b.Width));
+                                    int th = (int)((long)b.Height * tw / Math.Max(1, b.Width));
+
+                                    if (full == null || b.Width != lastBw || b.Height != lastBh)
                                     {
-                                        using (Graphics g2 = Graphics.FromImage(scaled))
-                                            g2.DrawImage(full, 0, 0, tw, th);
-                                        using (MemoryStream ms = new MemoryStream())
-                                        {
-                                            if (jpgEnc != null)
-                                            {
-                                                EncoderParameters ep = new EncoderParameters(1);
-                                                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
-                                                scaled.Save(ms, jpgEnc, ep);
-                                            }
-                                            else scaled.Save(ms, ImageFormat.Jpeg);
-                                            byte[] frame = ms.ToArray();
-                                            lock (txLock)
-                                            {
-                                                bw.Write((byte)'F');
-                                                bw.Write(frame.Length);
-                                                bw.Write(frame);
-                                                bw.Flush();
-                                            }
-                                        }
+                                        if (gFull != null) gFull.Dispose();
+                                        if (full != null) full.Dispose();
+                                        full = new Bitmap(b.Width, b.Height, PixelFormat.Format24bppRgb);
+                                        gFull = Graphics.FromImage(full);
+                                        lastBw = b.Width; lastBh = b.Height;
                                     }
+                                    if (scaled == null || tw != lastTw || th != lastTh)
+                                    {
+                                        if (gScaled != null) gScaled.Dispose();
+                                        if (scaled != null) scaled.Dispose();
+                                        scaled = new Bitmap(tw, th, PixelFormat.Format24bppRgb);
+                                        gScaled = Graphics.FromImage(scaled);
+                                        gScaled.CompositingMode = CompositingMode.SourceCopy;
+                                        gScaled.InterpolationMode = InterpolationMode.Bilinear;
+                                        lastTw = tw; lastTh = th;
+                                    }
+
+                                    gFull.CopyFromScreen(b.Location, Point.Empty, b.Size, CopyPixelOperation.SourceCopy);
+                                    gScaled.DrawImage(full, 0, 0, tw, th);
+
+                                    ms.SetLength(0);
+                                    if (jpgEnc != null)
+                                    {
+                                        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)q);
+                                        scaled.Save(ms, jpgEnc, ep);
+                                    }
+                                    else scaled.Save(ms, ImageFormat.Jpeg);
+
+                                    int len = (int)ms.Length;
+                                    byte[] buf = ms.GetBuffer();
+                                    lock (txLock)
+                                    {
+                                        bw.Write((byte)'F');
+                                        bw.Write(len);
+                                        bw.Write(buf, 0, len);
+                                        bw.Flush();
+                                    }
+
+                                    int targetMs = Math.Max(18, 1000 / Math.Max(15, _presetFps));
+                                    int rem = targetMs - (int)sw.ElapsedMilliseconds;
+                                    if (rem > 2) Thread.Sleep(rem);
                                 }
-                                Thread.Sleep(33); // ~30 FPS over Wi-Fi
+                                catch { alive = false; break; }
                             }
-                            catch { alive = false; break; }
+                        }
+                        finally
+                        {
+                            if (gFull != null) gFull.Dispose();
+                            if (full != null) full.Dispose();
+                            if (gScaled != null) gScaled.Dispose();
+                            if (scaled != null) scaled.Dispose();
+                            ms.Dispose();
+                            ep.Dispose();
                         }
                     });
                     streamThread.IsBackground = true;
@@ -288,9 +506,19 @@ namespace Surface2HubPCAgent
             }
         }
 
+        private void SendMonitorsPacket(BinaryWriter bw, object txLock)
+        {
+            try
+            {
+                byte[] data = Encoding.UTF8.GetBytes(SerializeMonitors());
+                lock (txLock) { bw.Write((byte)'M'); bw.Write(data.Length); bw.Write(data); bw.Flush(); }
+            }
+            catch { }
+        }
+
         private void ProcessCommand(string cmd, ref bool streaming, ref int quality, ref int maxW, BinaryWriter bw, object txLock)
         {
-            Rectangle b = Screen.PrimaryScreen.Bounds;
+            Rectangle b = GetActiveMonitorBounds();
             if (cmd.StartsWith("STREAM:"))
             {
                 string[] p = cmd.Split(':');
@@ -298,6 +526,36 @@ namespace Surface2HubPCAgent
                 if (p.Length > 2) int.TryParse(p[2], out quality);
                 if (p.Length > 3) int.TryParse(p[3], out maxW);
                 Log("2nd Monitor stream: " + (streaming ? "ON (" + maxW + "px Q=" + quality + ")" : "OFF"));
+            }
+            else if (cmd == "LISTMON")
+            {
+                try { this.BeginInvoke((Action)RefreshMonitors); } catch { }
+                SendMonitorsPacket(bw, txLock);
+            }
+            else if (cmd.StartsWith("SETMON:"))
+            {
+                int idx;
+                if (int.TryParse(cmd.Substring(7), out idx))
+                {
+                    SelectMonitorFromRemote(idx);
+                    SendMonitorsPacket(bw, txLock);
+                }
+            }
+            else if (cmd.StartsWith("MREL:"))
+            {
+                string[] p = cmd.Split(':');
+                int dx, dy;
+                if (p.Length >= 3 && int.TryParse(p[1], out dx) && int.TryParse(p[2], out dy))
+                {
+                    Native.POINT cur;
+                    if (Native.GetCursorPos(out cur))
+                        Native.SetCursorPos(cur.X + dx, cur.Y + dy);
+                }
+            }
+            else if (cmd == "LCLICK")
+            {
+                Native.mouse_event(Native.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+                Native.mouse_event(Native.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
             }
             else if (cmd.StartsWith("MMOVE:") || cmd.StartsWith("MDOWN:") || cmd.StartsWith("MUP:") || cmd.StartsWith("RDOWN:") || cmd.StartsWith("RUP:"))
             {

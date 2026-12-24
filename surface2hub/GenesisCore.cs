@@ -623,44 +623,62 @@ namespace Surface2Hub
             bool fullWinRow, int winBase, bool winRight, int winHPos)
         {
             int winCols = scrW == 320 ? 64 : 32;
-            for (int x = 0; x < scrW; x++)
+            int pxMaskW = ((wMask + 1) << 3) - 1;
+            int pxMaskH = ((hMask + 1) << 3) - 1;
+            int x = 0;
+            while (x < scrW)
             {
                 bool useWin = (vsramSlot == 0) && (fullWinRow || (winRight ? (x >= winHPos) : (x < winHPos)));
-                int sx, sy, addr;
+                int sx, sy, addr, run;
                 if (useWin)
                 {
                     sx = x;
                     sy = y;
                     addr = (winBase + (((sy >> 3) * winCols + (sx >> 3)) << 1)) & 0xFFFF;
+                    run = 8 - (sx & 7);
+                    if (!fullWinRow && !winRight && x + run > winHPos) run = winHPos - x;
                 }
                 else
                 {
                     int col = x >> 4;
                     int vScroll = vColMode ? _vsram[((col << 1) + vsramSlot) & 39] : _vsram[vsramSlot];
-                    sx = (x - hScroll) & ((wMask + 1) * 8 - 1);
-                    sy = (y + vScroll) & ((hMask + 1) * 8 - 1);
+                    sx = (x - hScroll) & pxMaskW;
+                    sy = (y + vScroll) & pxMaskH;
                     addr = (mapBase + ((((sy >> 3) & hMask) * planeW + ((sx >> 3) & wMask)) << 1)) & 0xFFFF;
+                    run = 8 - (sx & 7);
+                    if (vColMode)
+                    {
+                        int colRem = 16 - (x & 15);
+                        if (run > colRem) run = colRem;
+                    }
+                    if (vsramSlot == 0 && !fullWinRow && winRight && x < winHPos && x + run > winHPos)
+                        run = winHPos - x;
                 }
+                if (x + run > scrW) run = scrW - x;
 
                 ushort entry = (ushort)((_vram[addr] << 8) | _vram[(addr + 1) & 0xFFFF]);
-                int prio = (entry >> 15) & 1;
-                byte wantPrio = (byte)(prio != 0 ? 2 : 1);
-                if (_linePrio[xPad + x] > wantPrio) continue;
-
+                byte wantPrio = (byte)((entry & 0x8000) != 0 ? 2 : 1);
                 int tile = entry & 0x7FF;
                 int pal = ((entry >> 13) & 3) << 4;
                 bool hflip = (entry & 0x0800) != 0;
-                bool vflip = (entry & 0x1000) != 0;
+                int ty = (entry & 0x1000) != 0 ? (7 - (sy & 7)) : (sy & 7);
+                int tileRowAddr = ((tile << 5) + (ty << 2)) & 0xFFFF;
+                int subX = sx & 7;
 
-                int tx = hflip ? (7 - (sx & 7)) : (sx & 7);
-                int ty = vflip ? (7 - (sy & 7)) : (sy & 7);
-                byte b = _vram[((tile << 5) + (ty << 2) + (tx >> 1)) & 0xFFFF];
-                int pix = (tx & 1) == 0 ? (b >> 4) : (b & 0xF);
-                if (pix != 0)
+                for (int k = 0; k < run; k++)
                 {
-                    _fb[rowOff + xPad + x] = _cramRgb[pal | pix];
-                    _linePrio[xPad + x] = wantPrio;
+                    int dx = xPad + x + k;
+                    if (_linePrio[dx] > wantPrio) continue;
+                    int tx = hflip ? (7 - (subX + k)) : (subX + k);
+                    byte b = _vram[(tileRowAddr + (tx >> 1)) & 0xFFFF];
+                    int pix = (tx & 1) == 0 ? (b >> 4) : (b & 0xF);
+                    if (pix != 0)
+                    {
+                        _fb[rowOff + dx] = _cramRgb[pal | pix];
+                        _linePrio[dx] = wantPrio;
+                    }
                 }
+                x += run;
             }
         }
 

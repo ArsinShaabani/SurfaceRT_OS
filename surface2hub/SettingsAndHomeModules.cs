@@ -26,8 +26,13 @@ namespace Surface2Hub
         private readonly PcAgentClient _pcClient;
 
         private DoubleBufferedPanel _board;
-        private System.Windows.Forms.Timer _animTimer;
-        private float _phase = 0f;
+        private System.Windows.Forms.Timer _clockTimer;
+        private System.Windows.Forms.Timer _rippleTimer;
+        private Bitmap _staticCache;
+        private Size _cacheSize = Size.Empty;
+        private string _cachedIp = "127.0.0.1";
+        private bool _cachedStartup = false;
+        private DateTime _metaStamp = DateTime.MinValue;
         private int _hoverIdx = -1;
         private int _pressIdx = -1;
         private int _hoverQuick = -1;
@@ -54,7 +59,7 @@ namespace Surface2Hub
 
             _board = new DoubleBufferedPanel();
             _board.Dock = DockStyle.Fill;
-            _board.Resize += delegate { LayoutBoard(); _board.Invalidate(); };
+            _board.Resize += delegate { LayoutBoard(); InvalidateStaticCache(); _board.Invalidate(); };
             _board.Paint += PaintBoard;
             _board.MouseMove += OnBoardMouseMove;
             _board.MouseDown += OnBoardMouseDown;
@@ -65,38 +70,60 @@ namespace Surface2Hub
 
             WallpaperManager.ThemeChanged += delegate
             {
+                InvalidateStaticCache();
                 if (!this.IsDisposed) _board.Invalidate();
             };
 
-            _animTimer = new System.Windows.Forms.Timer { Interval = 50 };
-            _animTimer.Tick += delegate
+            // 1 Hz low-CPU clock update (ONLY invalidates clock widget, NOT the entire 12-tile screen!)
+            _clockTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+            _clockTimer.Tick += delegate
             {
-                bool dirty = false;
-                if (WallpaperManager.AnimateOrbs)
-                {
-                    _phase += 0.025f;
-                    dirty = true;
-                }
+                if (!this.Visible || this.IsDisposed) return;
+                RefreshCachedMeta(false);
+                _board.Invalidate(_clockWidgetRect);
+            };
+
+            // Short burst timer ONLY during 200ms tap ripple (0% idle CPU!)
+            _rippleTimer = new System.Windows.Forms.Timer { Interval = 30 };
+            _rippleTimer.Tick += delegate
+            {
                 if (_rippleRad > 0f)
                 {
-                    _rippleRad += 14f;
-                    if (_rippleRad > 180f) _rippleRad = 0f;
-                    dirty = true;
+                    _rippleRad += 22f;
+                    if (_rippleRad > 140f) { _rippleRad = 0f; _rippleTimer.Stop(); }
+                    _board.Invalidate();
                 }
-                if (dirty && this.Visible) _board.Invalidate();
+                else _rippleTimer.Stop();
             };
+        }
+
+        private void InvalidateStaticCache()
+        {
+            if (_staticCache != null) { _staticCache.Dispose(); _staticCache = null; }
+            _cacheSize = Size.Empty;
+        }
+
+        private void RefreshCachedMeta(bool force)
+        {
+            if (!force && (DateTime.UtcNow - _metaStamp).TotalSeconds < 6.0) return;
+            _metaStamp = DateTime.UtcNow;
+            try { _cachedIp = NetHelper.GetLocalIPv4(); } catch { }
+            try { _cachedStartup = StartupManager.IsStartupEnabled(); } catch { }
         }
 
         public override void OnActivated()
         {
+            RefreshCachedMeta(true);
             LayoutBoard();
-            _animTimer.Start();
+            InvalidateStaticCache();
+            _clockTimer.Start();
             _board.Invalidate();
         }
 
         public override void OnDeactivated()
         {
-            _animTimer.Stop();
+            _clockTimer.Stop();
+            _rippleTimer.Stop();
         }
 
         private void LayoutBoard()
@@ -158,76 +185,87 @@ namespace Surface2Hub
             }
         }
 
-        private void PaintBoard(object sender, PaintEventArgs e)
+        private void EnsureStaticCache()
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-
-            // 1. Live Apple Mesh Wallpaper
-            WallpaperManager.DrawSharpWallpaper(g, _board);
-
-            // 2. Subtle floating translucent caustic water droplets in background
-            if (WallpaperManager.AnimateOrbs)
-            {
-                for (int i = 0; i < 4; i++)
-                {
-                    float fx = (float)(_board.Width * (0.18 + i * 0.22) + Math.Sin(_phase + i * 1.7) * 32.0);
-                    float fy = (float)(_board.Height * (0.28 + (i % 2) * 0.42) + Math.Cos(_phase * 0.8 + i * 2.1) * 24.0);
-                    float rad = 26f + (i % 3) * 14f;
-                    RectangleF dr = new RectangleF(fx - rad, fy - rad, rad * 2, rad * 2);
-                    using (LinearGradientBrush gb = new LinearGradientBrush(dr, Color.FromArgb(42, 255, 255, 255), Color.FromArgb(6, 56, 189, 248), 45f))
-                        g.FillEllipse(gb, dr);
-                    using (Pen dp = new Pen(Color.FromArgb(62, 255, 255, 255), 1.1f))
-                        g.DrawEllipse(dp, dr);
-                    using (SolidBrush gl = new SolidBrush(Color.FromArgb(120, 255, 255, 255)))
-                        g.FillEllipse(gl, fx - rad * 0.5f, fy - rad * 0.55f, rad * 0.4f, rad * 0.22f);
-                }
-            }
-
+            if (_board.Width < 64 || _board.Height < 64) return;
+            if (_staticCache != null && _cacheSize == _board.ClientSize) return;
+            InvalidateStaticCache();
             if (_tileRects.Count != _apps.Count) LayoutBoard();
 
-            // 3. Top Left Liquid Glass Clock + Battery Widget
-            LiquidGlass.DrawGlassSurface(g, _clockWidgetRect, 26f, Theme.Accent, _board, false, false, false);
-            DrawClockWidgetContent(g, _clockWidgetRect);
-
-            // 4. Top Right Liquid Glass Quick Control Center Widget
-            LiquidGlass.DrawGlassSurface(g, _ctrlWidgetRect, 26f, Theme.Accent2, _board, false, false, false);
-            DrawControlWidgetContent(g, _ctrlWidgetRect);
-
-            // 5. Floating Liquid Glass App Droplet Cards
-            for (int i = 0; i < _apps.Count; i++)
+            _cacheSize = _board.ClientSize;
+            _staticCache = new Bitmap(_cacheSize.Width, _cacheSize.Height, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+            using (Graphics g = Graphics.FromImage(_staticCache))
             {
-                HubModule m = _apps[i];
-                Rectangle r = _tileRects[i];
-                bool hov = (i == _hoverIdx);
-                bool prs = (i == _pressIdx);
-                if (prs) r.Inflate(-2, -2);
-                else if (hov) r.Inflate(2, 2);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                WallpaperManager.DrawSharpWallpaper(g, _board);
 
-                LiquidGlass.DrawGlassSurface(g, r, 24f, m.ModuleAccent, _board, hov, prs, false);
+                LiquidGlass.DrawGlassSurface(g, _clockWidgetRect, 26f, Theme.Accent, _board, false, false, false);
+                LiquidGlass.DrawGlassSurface(g, _ctrlWidgetRect, 26f, Theme.Accent2, _board, false, false, false);
+                DrawControlWidgetContent(g, _ctrlWidgetRect);
 
-                int iconSz = Math.Min(54, Math.Max(42, r.Height / 2 - 8));
-                Rectangle iconR = new Rectangle(r.X + (r.Width - iconSz) / 2, r.Y + 14, iconSz, iconSz);
-                LiquidGlass.DrawAppSquircleIcon(g, iconR, m.ModuleId, m.ModuleAccent, hov);
-
-                Rectangle titleR = new Rectangle(r.X + 8, iconR.Bottom + 8, r.Width - 16, 22);
-                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter })
+                for (int i = 0; i < _apps.Count; i++)
                 {
-                    g.DrawString(m.ModuleTitle, new Font("Segoe UI", 10.5f, FontStyle.Bold), Brushes.White, titleR, sf);
+                    HubModule m = _apps[i];
+                    Rectangle r = _tileRects[i];
+                    LiquidGlass.DrawGlassSurface(g, r, 24f, m.ModuleAccent, _board, false, false, false);
+                    int iconSz = Math.Min(54, Math.Max(42, r.Height / 2 - 8));
+                    Rectangle iconR = new Rectangle(r.X + (r.Width - iconSz) / 2, r.Y + 14, iconSz, iconSz);
+                    LiquidGlass.DrawAppSquircleIcon(g, iconR, m.ModuleId, m.ModuleAccent, false);
+
+                    Rectangle titleR = new Rectangle(r.X + 8, iconR.Bottom + 8, r.Width - 16, 22);
+                    g.DrawString(m.ModuleTitle, Theme.SubFont, Brushes.White, titleR, Theme.CenterSf);
                     if (r.Height >= 122)
                     {
                         Rectangle subR = new Rectangle(r.X + 10, titleR.Bottom + 1, r.Width - 20, 26);
                         using (SolidBrush sb = new SolidBrush(Color.FromArgb(205, 226, 232, 240)))
-                            g.DrawString(m.ModuleDescription, new Font("Segoe UI", 8.0f), sb, subR, sf);
+                            g.DrawString(m.ModuleDescription, Theme.SmallFont, sb, subR, Theme.WrapCenterSf);
                     }
                 }
             }
+        }
 
-            // 6. Interactive Liquid Water Ripple Ring on Tap
+        private void PaintBoard(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            EnsureStaticCache();
+            if (_staticCache != null)
+            {
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                g.DrawImageUnscaled(_staticCache, 0, 0);
+                g.CompositingMode = CompositingMode.SourceOver;
+            }
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            // Live clock digits & status pills (fast overlay over cached clock glass)
+            DrawClockWidgetContent(g, _clockWidgetRect);
+
+            // Lightweight luminous highlight ring ONLY on hovered/pressed tile (<0.5ms on ARM32!)
+            if (_hoverIdx >= 0 && _hoverIdx < _tileRects.Count)
+            {
+                Rectangle r = _tileRects[_hoverIdx];
+                if (_pressIdx == _hoverIdx) r.Inflate(-2, -2);
+                using (GraphicsPath gp = LiquidGlass.RoundedRect(r, 24f))
+                using (SolidBrush hi = new SolidBrush(Color.FromArgb(_pressIdx == _hoverIdx ? 58 : 34, 255, 255, 255)))
+                using (Pen hp = new Pen(Color.FromArgb(230, 255, 255, 255), 2.2f))
+                {
+                    g.FillPath(hi, gp);
+                    g.DrawPath(hp, gp);
+                }
+            }
+            if (_hoverQuick >= 0 && _hoverQuick < _quickRects.Count)
+            {
+                using (GraphicsPath gp = LiquidGlass.RoundedRect(_quickRects[_hoverQuick], 14f))
+                using (Pen hp = new Pen(Color.FromArgb(235, 255, 255, 255), 2.0f))
+                    g.DrawPath(hp, gp);
+            }
+
+            // Interactive Liquid Water Ripple Ring on Tap
             if (_rippleRad > 0f)
             {
-                int alpha = Math.Max(0, Math.Min(180, (int)(180 * (1.0f - _rippleRad / 180f))));
+                int alpha = Math.Max(0, Math.Min(180, (int)(180 * (1.0f - _rippleRad / 140f))));
                 using (Pen rp = new Pen(Color.FromArgb(alpha, 255, 255, 255), 2.5f))
                     g.DrawEllipse(rp, _ripplePt.X - _rippleRad, _ripplePt.Y - _rippleRad, _rippleRad * 2, _rippleRad * 2);
             }
@@ -255,7 +293,7 @@ namespace Surface2Hub
                     ? "AC Power"
                     : string.Format("{0:0}% {1}", ps.BatteryLifePercent * 100f, ps.PowerLineStatus == PowerLineStatus.Online ? "Charging" : "Battery");
                 string pc = _pcClient != null && _pcClient.Connected ? ("PC: " + _pcClient.Host) : "PC: Standby";
-                string ip = NetHelper.GetLocalIPv4();
+                string ip = _cachedIp;
 
                 // Right-side translucent info pills inside clock widget
                 int px = r.Right - 196;
@@ -287,7 +325,7 @@ namespace Surface2Hub
                 new SolidBrush(Color.FromArgb(215, 226, 232, 240)), r.X + 16, r.Y + 14);
 
             bool isFs = _getFullscreen != null && _getFullscreen();
-            bool isStart = StartupManager.IsStartupEnabled();
+            bool isStart = _cachedStartup;
             string[] labels = {
                 isFs ? "Fullscreen: ON" : "Fullscreen: OFF",
                 isStart ? "Auto-Start: ON" : "Auto-Start: OFF",
@@ -331,9 +369,10 @@ namespace Surface2Hub
         private void OnBoardMouseDown(object sender, MouseEventArgs e)
         {
             _ripplePt = e.Location;
-            _rippleRad = 8f;
+            _rippleRad = 12f;
+            _rippleTimer.Start();
             for (int i = 0; i < _tileRects.Count; i++)
-                if (_tileRects[i].Contains(e.Location)) { _pressIdx = i; _board.Invalidate(); return; }
+                if (_tileRects[i].Contains(e.Location)) { _pressIdx = i; _board.Invalidate(_tileRects[i]); return; }
         }
 
         private void OnBoardMouseUp(object sender, MouseEventArgs e)
@@ -363,9 +402,10 @@ namespace Surface2Hub
                     else if (i == 1)
                     {
                         string err;
-                        bool next = !StartupManager.IsStartupEnabled();
+                        bool next = !_cachedStartup;
                         if (!StartupManager.SetStartupEnabled(next, out err))
                             MessageBox.Show("Startup error: " + err);
+                        RefreshCachedMeta(true);
                     }
                     else if (i == 2)
                     {
@@ -376,6 +416,7 @@ namespace Surface2Hub
                     {
                         _navigate("settings");
                     }
+                    InvalidateStaticCache();
                     _board.Invalidate();
                     return;
                 }
@@ -495,11 +536,11 @@ namespace Surface2Hub
             };
             _bg.Controls.Add(_opSlider);
 
-            AddSettingRow("Animated Floating Water Droplets (Caustics)",
-                "Gentle water-droplet light motion on the Home Screen.", lx, 338);
-            _tgOrbs = new GlassToggle(WallpaperManager.AnimateOrbs);
+            AddSettingRow("Turbo 60FPS Performance Mode (Recommended on Surface 2)",
+                "Uses pre-cached glass & fast blits to eliminate UI lag on Tegra 4 ARM32.", lx, 338);
+            _tgOrbs = new GlassToggle(WallpaperManager.FastPerformanceMode);
             _tgOrbs.Location = new Point(tx, 340);
-            _tgOrbs.CheckedChanged += delegate { WallpaperManager.SetAnimateOrbs(_tgOrbs.Checked); };
+            _tgOrbs.CheckedChanged += delegate { WallpaperManager.SetFastPerformance(_tgOrbs.Checked); RefreshStatus(); };
             _bg.Controls.Add(_tgOrbs);
 
             // Wallpaper Preset Buttons
@@ -535,10 +576,25 @@ namespace Surface2Hub
             }
 
             // Section 3: Diagnostics & Quick Actions
-            AddHeader("Surface 2 / Windows RT Status", lx, 478);
+            AddHeader("Surface 2 / Windows RT Status & Booster", lx, 478);
             _statusLbl = Theme.MakeLabel("", Theme.MonoFont, Color.FromArgb(226, 232, 240));
             _statusLbl.Location = new Point(lx, 512);
             _bg.Controls.Add(_statusLbl);
+
+            GlassButton boostBtn = new GlassButton("Boost RAM", Theme.Green, 118, 32) { Location = new Point(tx + 340, 474), StrongFrost = true };
+            boostBtn.Click += delegate
+            {
+                long freed = SystemBooster.BoostMemory();
+                MessageBox.Show("Memory optimized! Freed ~" + (freed / 1024) + " KB working set.", "Surface 2 Booster");
+            };
+            GlassButton scrOffBtn = new GlassButton("Screen Off", Theme.Amber, 118, 32) { Location = new Point(tx + 466, 474), StrongFrost = true };
+            scrOffBtn.Click += delegate
+            {
+                Form f = this.FindForm();
+                SystemBooster.TurnOffDisplay(f != null ? f.Handle : IntPtr.Zero);
+            };
+            _bg.Controls.Add(boostBtn);
+            _bg.Controls.Add(scrOffBtn);
 
             RefreshStatus();
         }

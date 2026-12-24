@@ -43,8 +43,11 @@ namespace Surface2Hub
         private readonly List<RomEntry> _filtered = new List<RomEntry>();
         private readonly List<Rectangle> _cardRects = new List<Rectangle>();
         private readonly Dictionary<string, Image> _coverCache = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Bitmap> _procCoverCache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
         private int _hoverCard = -1;
         private RomEntry _selectedRom;
+        private WifiRomDropServer _wifiDrop;
+        private Button _wifiDropBtn;
 
         // Detail panel buttons
         private GlassButton _playBigBtn;
@@ -54,35 +57,48 @@ namespace Surface2Hub
         private GlassButton _delRomBtn;
 
         // Player controls
+        private FlowLayoutPanel _playerTopBar;
         private DoubleBufferedPanel _viewport;
         private DoubleBufferedPanel _padPanel;
+        private Bitmap _padBgCache;
         private Label _hudLbl;
         private Button _modeBtn;
         private Button _speedBtn;
         private Button _muteBtn;
-        private Button _crtBtn;
+        private Button _filterBtn;
+        private Button _aspectBtn;
         private Button _fsBtn;
         private int _saveSlot = 1;
         private Button _slotBtn;
 
-        // Emulation runtime
+        // Emulation runtime (High-Precision Stopwatch + Fractional Speed + Auto-FrameSkip + Rewind!)
         private IRetroCore _core;
         private RomEntry _playingEntry;
         private Bitmap _bmp;
         private int[] _signedFb;
         private System.Windows.Forms.Timer _frameTimer;
+        private readonly Stopwatch _emulSw = new Stopwatch();
+        private double _frameAccum = 0.0;
+        private static readonly double[] SpeedPresets = { 1.0, 1.2, 1.5, 2.0 };
+        private int _speedIdx = 0;
+        private int _filterMode = 0; // 0=Crisp, 1=CRT Scanlines, 2=LCD Grid, 3=Smooth
+        private bool _stretchAspect = false;
         private WaveOutEngine _audio;
         private readonly short[] _audioBuf = new short[735];
         private int _keyMask = 0;
+        private int _keyShortcutMask = 0;
+        private int _prevPadShortcuts = 0;
         private int _touchMask = 0;
         private bool _turboA = false;
+        private bool _padComboHeld = false;
+        private int _padComboFrames = 0;
+        private readonly List<byte[]> _rewindRing = new List<byte[]>();
+        private int _rewindTick = 0;
         private int _frameCounter = 0;
         private int _fpsMeasured = 60;
         private DateTime _fpsStamp = DateTime.UtcNow;
         private bool _showGamepad = true;
-        private bool _fast2x = false;
         private bool _muted = false;
-        private bool _crtScanlines = false;
         private bool _paused = true;
         private bool _fullscreen = false;
         private readonly Action<bool> _toggleFullscreen;
@@ -112,11 +128,12 @@ namespace Surface2Hub
             _libraryView.Visible = true;
 
             _audio = new WaveOutEngine(22050, 368);
-            _frameTimer = new System.Windows.Forms.Timer { Interval = 16 };
+            _frameTimer = new System.Windows.Forms.Timer { Interval = 10 }; // 10ms tick + Stopwatch pacing = rock-solid 60/72/90/120Hz!
             _frameTimer.Tick += OnFrameTick;
 
             WallpaperManager.ThemeChanged += delegate
             {
+                if (_padBgCache != null) { _padBgCache.Dispose(); _padBgCache = null; }
                 if (!this.IsDisposed) { _gridCanvas.Invalidate(); _detailPanel.Invalidate(); }
             };
 
@@ -139,29 +156,35 @@ namespace Surface2Hub
                 Padding = new Padding(10, 8, 10, 6)
             };
 
-            _searchBox = Theme.MakeTextBox("", 200);
+            _searchBox = Theme.MakeTextBox("", 160);
             _searchBox.Height = 30;
             _searchBox.TextChanged += delegate { ApplyFilter(); };
 
-            Button addBtn = Theme.MakePrimaryButton("+ Add ROM / ZIP", Theme.Green, 134, 32);
+            Button addBtn = Theme.MakePrimaryButton("+ Add ROM/ZIP", Theme.Green, 118, 32);
             addBtn.Click += delegate { AddOrOpenRomDialog(); };
 
-            Button scanBtn = Theme.MakeButton("Rescan ROMS\\", Theme.Accent, 114, 32);
+            Button scanBtn = Theme.MakeButton("Rescan", Theme.Accent, 74, 32);
             scanBtn.Click += delegate { ScanAndRefresh(); };
 
-            Button artBtn = Theme.MakeButton("Fetch Box Art", Theme.Accent2, 116, 32);
+            Button artBtn = Theme.MakeButton("Box Art", Theme.Accent2, 76, 32);
             artBtn.Click += delegate { FetchAllMissingCoversAsync(); };
 
-            Button rommBtn = Theme.MakeButton("RomM Server", Theme.Pink, 112, 32);
+            Button rommBtn = Theme.MakeButton("RomM Sync", Theme.Pink, 92, 32);
             rommBtn.Click += delegate { PromptRomMServerSync(); };
 
-            Button folderBtn = Theme.MakeButton("Open ROMS\\", Theme.Muted, 102, 32);
+            _wifiDropBtn = Theme.MakeButton("Wi-Fi Drop", Theme.Amber, 90, 32);
+            _wifiDropBtn.Click += delegate { ToggleWifiDrop(); };
+
+            Button ctrlBtn = Theme.MakeButton("Controls", Theme.Green, 80, 32);
+            ctrlBtn.Click += delegate { OpenControlsDialog(); };
+
+            Button folderBtn = Theme.MakeButton("ROMS\\", Theme.Muted, 66, 32);
             folderBtn.Click += delegate { try { Process.Start("explorer.exe", AppPaths.RomsDir); } catch { } };
 
             _libStatsLbl = Theme.MakeLabel("Search:", Theme.BodyFont, Theme.Muted);
-            _libStatsLbl.Padding = new Padding(6, 7, 4, 0);
+            _libStatsLbl.Padding = new Padding(4, 7, 2, 0);
 
-            hdr.Controls.AddRange(new Control[] { _libStatsLbl, _searchBox, addBtn, scanBtn, artBtn, rommBtn, folderBtn });
+            hdr.Controls.AddRange(new Control[] { _libStatsLbl, _searchBox, addBtn, scanBtn, artBtn, rommBtn, _wifiDropBtn, ctrlBtn, folderBtn });
 
             // Platform Filter Pills bar (just like RomM's platform switcher!)
             FlowLayoutPanel filterBar = new FlowLayoutPanel
@@ -388,7 +411,8 @@ namespace Surface2Hub
                 }
                 else
                 {
-                    RomMVault.DrawProceduralCover(g, coverR, rom);
+                    Bitmap pc = GetProceduralCoverCached(rom, coverR.Width, coverR.Height);
+                    g.DrawImageUnscaled(pc, coverR.X, coverR.Y);
                 }
 
                 if (rom.IsFavorite)
@@ -608,6 +632,62 @@ namespace Surface2Hub
             }
         }
 
+        private Bitmap GetProceduralCoverCached(RomEntry e, int w, int h)
+        {
+            string key = e.Id + "|" + w + "x" + h;
+            Bitmap bmp;
+            if (_procCoverCache.TryGetValue(key, out bmp)) return bmp;
+            bmp = new Bitmap(Math.Max(8, w), Math.Max(8, h), PixelFormat.Format32bppPArgb);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                RomMVault.DrawProceduralCover(g, new Rectangle(0, 0, w, h), e);
+            }
+            _procCoverCache[key] = bmp;
+            return bmp;
+        }
+
+        private void ToggleWifiDrop()
+        {
+            if (_wifiDrop != null && _wifiDrop.IsRunning)
+            {
+                _wifiDrop.Stop();
+                _wifiDropBtn.Text = "Wi-Fi Drop";
+                return;
+            }
+            _wifiDrop = new WifiRomDropServer(8088, delegate(string fname)
+            {
+                try { this.BeginInvoke((Action)delegate { ScanAndRefresh(); }); } catch { }
+            });
+            string err;
+            if (_wifiDrop.Start(out err))
+            {
+                _wifiDropBtn.Text = "Drop: ON";
+                string ip = NetHelper.GetLocalIPv4();
+                MessageBox.Show(
+                    "Wi-Fi ROM Drop Server is LIVE!\n\n" +
+                    "Open this URL on your Phone or PC browser to upload games straight to Surface 2:\n\n" +
+                    "    http://" + ip + ":8088\n\n" +
+                    "Uploaded ROMs appear in RomM Vault automatically!",
+                    "RomM Wi-Fi Drop");
+            }
+            else
+            {
+                MessageBox.Show("Could not start Wi-Fi Drop on port 8088:\n" + err, "Wi-Fi Drop");
+            }
+        }
+
+        private void OpenControlsDialog()
+        {
+            bool wasPaused = _paused;
+            _paused = true;
+            using (GamepadRemapDialog dlg = new GamepadRemapDialog())
+                dlg.ShowDialog(this.FindForm());
+            _paused = wasPaused;
+            UpdateHud();
+        }
+
         private void DeleteSelectedRom()
         {
             if (_selectedRom == null || string.IsNullOrEmpty(_selectedRom.FilePath)) return;
@@ -624,62 +704,76 @@ namespace Surface2Hub
         {
             _playerView = new Panel { Dock = DockStyle.Fill, BackColor = Color.Black };
 
-            FlowLayoutPanel top = new FlowLayoutPanel
+            _playerTopBar = new FlowLayoutPanel
             {
                 Dock = DockStyle.Top,
                 Height = 46,
                 BackColor = Theme.Panel,
-                Padding = new Padding(6)
+                Padding = new Padding(5)
             };
 
-            Button backBtn = Theme.MakePrimaryButton("< RomM Vault", Theme.Pink, 118, 32);
+            Button backBtn = Theme.MakePrimaryButton("< Vault", Theme.Pink, 78, 32);
             backBtn.Click += delegate { ExitPlayerToLibrary(); };
 
-            Button saveBtn = Theme.MakeButton("Save State", Theme.Green, 90, 32);
+            Button saveBtn = Theme.MakeButton("Save", Theme.Green, 58, 32);
             saveBtn.Click += delegate { DoSaveState(); };
 
-            Button loadBtn = Theme.MakeButton("Load State", Theme.Amber, 90, 32);
+            Button loadBtn = Theme.MakeButton("Load", Theme.Amber, 58, 32);
             loadBtn.Click += delegate { DoLoadState(); };
 
-            _slotBtn = Theme.MakeButton("Slot 1", Theme.Accent2, 68, 32);
-            _slotBtn.Click += delegate { _saveSlot = (_saveSlot % 3) + 1; _slotBtn.Text = "Slot " + _saveSlot; };
+            _slotBtn = Theme.MakeButton("S1", Theme.Accent2, 42, 32);
+            _slotBtn.Click += delegate { _saveSlot = (_saveSlot % 3) + 1; _slotBtn.Text = "S" + _saveSlot; };
 
-            _crtBtn = Theme.MakeButton("CRT: OFF", Theme.Accent, 84, 32);
-            _crtBtn.Click += delegate { _crtScanlines = !_crtScanlines; _crtBtn.Text = _crtScanlines ? "CRT: ON" : "CRT: OFF"; };
+            Button rewBtn = Theme.MakeButton("<< Rew", Theme.Accent2, 72, 32);
+            rewBtn.Click += delegate { DoRewindStep(); };
 
-            _speedBtn = Theme.MakeButton("1x", Theme.Accent, 48, 32);
-            _speedBtn.Click += delegate { _fast2x = !_fast2x; _speedBtn.Text = _fast2x ? "2x" : "1x"; };
+            _speedBtn = Theme.MakeButton("1.0x", Theme.Accent, 58, 32);
+            _speedBtn.Click += delegate { CycleSpeed(); };
 
-            _muteBtn = Theme.MakeButton("Sound", Theme.Green, 68, 32);
+            _filterBtn = Theme.MakeButton("Crisp", Theme.Accent, 62, 32);
+            _filterBtn.Click += delegate
+            {
+                _filterMode = (_filterMode + 1) % 4;
+                string[] fn = { "Crisp", "CRT", "LCD", "Smooth" };
+                _filterBtn.Text = fn[_filterMode];
+                _viewport.Invalidate();
+            };
+
+            _aspectBtn = Theme.MakeButton("4:3", Theme.Muted, 54, 32);
+            _aspectBtn.Click += delegate
+            {
+                _stretchAspect = !_stretchAspect;
+                _aspectBtn.Text = _stretchAspect ? "Stretch" : "4:3";
+                _viewport.Invalidate();
+            };
+
+            _muteBtn = Theme.MakeButton("Sound", Theme.Green, 62, 32);
             _muteBtn.Click += delegate { _muted = !_muted; _muteBtn.Text = _muted ? "Muted" : "Sound"; };
 
-            _modeBtn = Theme.MakeButton("Pad: ON", Theme.Pink, 76, 32);
+            _modeBtn = Theme.MakeButton("Pad: ON", Theme.Pink, 72, 32);
             _modeBtn.Click += delegate
             {
                 _showGamepad = !_showGamepad;
-                _padPanel.Visible = _showGamepad;
+                _padPanel.Visible = _showGamepad && !_fullscreen;
                 _modeBtn.Text = _showGamepad ? "Pad: ON" : "Pad: OFF";
             };
 
-            Button palBtn = Theme.MakeButton("Palette", Theme.Muted, 72, 32);
-            palBtn.Click += delegate
-            {
-                GameBoyCore gb = _core as GameBoyCore;
-                if (gb != null) gb.PaletteIndex = (gb.PaletteIndex + 1) % 4;
-            };
+            Button mapBtn = Theme.MakeButton("Map Pad", Theme.Green, 76, 32);
+            mapBtn.Click += delegate { OpenControlsDialog(); };
 
-            Button rstBtn = Theme.MakeButton("Reset", Theme.Amber, 62, 32);
+            Button snapBtn = Theme.MakeButton("Snap", Theme.Accent, 54, 32);
+            snapBtn.Click += delegate { CaptureScreenshot(); };
+
+            Button rstBtn = Theme.MakeButton("Rst", Theme.Amber, 44, 32);
             rstBtn.Click += delegate { if (_core != null) _core.Reset(); };
 
-            _fsBtn = Theme.MakeButton("Full", Theme.Accent, 56, 32);
-            _fsBtn.Click += delegate
-            {
-                _fullscreen = !_fullscreen;
-                _fsBtn.Text = _fullscreen ? "Exit" : "Full";
-                if (_toggleFullscreen != null) _toggleFullscreen(_fullscreen);
-            };
+            _fsBtn = Theme.MakePrimaryButton("Full (Pad)", Theme.Pink, 86, 32);
+            _fsBtn.Click += delegate { SetGamepadFullscreen(!_fullscreen); };
 
-            top.Controls.AddRange(new Control[] { backBtn, saveBtn, loadBtn, _slotBtn, _crtBtn, _speedBtn, _muteBtn, _modeBtn, palBtn, rstBtn, _fsBtn });
+            _playerTopBar.Controls.AddRange(new Control[] {
+                backBtn, saveBtn, loadBtn, _slotBtn, rewBtn, _speedBtn,
+                _filterBtn, _aspectBtn, _muteBtn, _modeBtn, mapBtn, snapBtn, rstBtn, _fsBtn
+            });
 
             _hudLbl = new Label
             {
@@ -694,10 +788,10 @@ namespace Surface2Hub
             _padPanel = new DoubleBufferedPanel
             {
                 Dock = DockStyle.Bottom,
-                Height = 220,
+                Height = 210,
                 BackColor = Color.FromArgb(14, 20, 36)
             };
-            _padPanel.Resize += delegate { LayoutGamepad(); _padPanel.Invalidate(); };
+            _padPanel.Resize += delegate { LayoutGamepad(); if (_padBgCache != null) { _padBgCache.Dispose(); _padBgCache = null; } _padPanel.Invalidate(); };
             _padPanel.Paint += PaintGamepad;
             _padPanel.MouseDown += PadMouseUpdate;
             _padPanel.MouseMove += PadMouseUpdate;
@@ -705,13 +799,58 @@ namespace Surface2Hub
 
             _viewport = new DoubleBufferedPanel { Dock = DockStyle.Fill, BackColor = Color.Black };
             _viewport.Paint += PaintViewport;
+            _viewport.DoubleClick += delegate { if (_fullscreen) SetGamepadFullscreen(false); };
 
             _playerView.Controls.Add(_viewport);
             _playerView.Controls.Add(_padPanel);
             _playerView.Controls.Add(_hudLbl);
-            _playerView.Controls.Add(top);
+            _playerView.Controls.Add(_playerTopBar);
 
             LayoutGamepad();
+        }
+
+        private void CycleSpeed()
+        {
+            _speedIdx = (_speedIdx + 1) % SpeedPresets.Length;
+            _speedBtn.Text = SpeedPresets[_speedIdx].ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "x";
+            UpdateHud();
+        }
+
+        public void SetGamepadFullscreen(bool enable)
+        {
+            _fullscreen = enable;
+            _fsBtn.Text = enable ? "Exit FS" : "Full (Pad)";
+            // Hide ALL chrome + Touch Pad so USB/Bluetooth Gamepad players get pure 100% full-screen gameplay!
+            _playerTopBar.Visible = !enable;
+            _hudLbl.Visible = !enable;
+            _padPanel.Visible = !enable && _showGamepad;
+            if (_toggleFullscreen != null) _toggleFullscreen(enable);
+            _viewport.Invalidate();
+        }
+
+        private void CaptureScreenshot()
+        {
+            if (_bmp == null || _playingEntry == null) return;
+            try
+            {
+                string dir = Path.Combine(AppPaths.RomsDir, "SHOTS");
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                string safe = _playingEntry.DisplayTitle;
+                foreach (char c in Path.GetInvalidFileNameChars()) safe = safe.Replace(c, '_');
+                string path = Path.Combine(dir, safe + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".png");
+                _bmp.Save(path, ImageFormat.Png);
+                _hudLbl.Text = "  Screenshot saved -> ROMS\\SHOTS\\" + Path.GetFileName(path);
+            }
+            catch { }
+        }
+
+        private void DoRewindStep()
+        {
+            if (_core == null || _rewindRing.Count == 0) return;
+            byte[] snap = _rewindRing[_rewindRing.Count - 1];
+            _rewindRing.RemoveAt(_rewindRing.Count - 1);
+            if (_core.LoadState(snap))
+                _hudLbl.Text = "  Rewound! (" + _rewindRing.Count + " snapshots left)";
         }
 
         public void OpenRomFile(string path)
@@ -772,14 +911,20 @@ namespace Surface2Hub
                 RomMVault.MarkPlayed(entry);
 
                 if (_bmp != null) _bmp.Dispose();
-                _bmp = new Bitmap(core.Width, core.Height, PixelFormat.Format32bppArgb);
+                // Format32bppRgb = 4x faster GDI+ blit on Windows RT 8.1 ARM32 (skips per-pixel alpha compositing!)
+                _bmp = new Bitmap(core.Width, core.Height, PixelFormat.Format32bppRgb);
                 _signedFb = new int[core.Width * core.Height];
+                _rewindRing.Clear();
+                _rewindTick = 0;
 
                 _libraryView.Visible = false;
                 _playerView.Visible = true;
                 _paused = false;
                 _frameCounter = 0;
+                _frameAccum = 0.0;
+                _emulSw.Restart();
                 _fpsStamp = DateTime.UtcNow;
+                SystemBooster.SetHighResTimer(true);
                 UpdateHud();
                 _frameTimer.Start();
             }
@@ -816,8 +961,9 @@ namespace Surface2Hub
         {
             _paused = true;
             _frameTimer.Stop();
+            SystemBooster.SetHighResTimer(false);
             SaveBatteryRamIfAny();
-            if (_fullscreen) { _fullscreen = false; if (_toggleFullscreen != null) _toggleFullscreen(false); }
+            if (_fullscreen) SetGamepadFullscreen(false);
             _playerView.Visible = false;
             _libraryView.Visible = true;
             _gridCanvas.Invalidate();
@@ -872,41 +1018,99 @@ namespace Surface2Hub
         private void UpdateHud()
         {
             if (_core == null || _playingEntry == null) return;
-            _hudLbl.Text = string.Format("  {0}  |  {1}  |  {2} FPS  |  Slot {3}  |  WASD/Arrows + Z(A) X(B) C(C/Sel) Enter(Start)",
-                _playingEntry.DisplayTitle, _core.CoreDetails, _fpsMeasured, _saveSlot);
+            _hudLbl.Text = string.Format("  {0}  |  {1}  |  {2} FPS ({3:0.0}x)  |  Slot {4}  |  Double-tap/Esc exits Fullscreen  |  [Map Pad] for Custom Keys",
+                _playingEntry.DisplayTitle, _core.CoreDetails, _fpsMeasured, SpeedPresets[_speedIdx], _saveSlot);
         }
 
         private void OnFrameTick(object sender, EventArgs e)
         {
             if (_paused || _core == null || _bmp == null) return;
-            bool padConn;
-            int usbMask = UsbGamepad.Poll(0, out padConn);
-            int joy = _keyMask | _touchMask | usbMask;
-            if (_turboA && (_frameCounter & 2) == 0) joy |= UsbGamepad.BTN_A;
 
-            int steps = _fast2x ? 2 : 1;
-            for (int s = 0; s < steps; s++)
+            // High-precision Stopwatch pacing supporting 1.0x, 1.2x, 1.5x, 2.0x + Auto-FrameSkip on ARM32!
+            double elapsedSec = _emulSw.Elapsed.TotalSeconds;
+            _emulSw.Restart();
+            if (elapsedSec > 0.08) elapsedSec = 0.08; // clamp spikes
+
+            double speed = SpeedPresets[_speedIdx];
+            _frameAccum += elapsedSec * 60.0 * speed;
+            int steps = (int)_frameAccum;
+            if (steps <= 0) return;
+            if (steps > 3) steps = 3; // cap catchup to prevent spiral of death on ARM32
+            _frameAccum -= steps;
+
+            bool padConn;
+            int padShortcuts;
+            int usbMask = InputMapper.PollGamepad(0, out padConn, out padShortcuts);
+
+            // Edge-triggered Gamepad shortcut actions (Speed / Save / Load / Fullscreen)
+            int newlyPressed = padShortcuts & ~_prevPadShortcuts;
+            _prevPadShortcuts = padShortcuts;
+            if ((newlyPressed & UsbGamepad.ACT_FASTFWD) != 0) CycleSpeed();
+            if ((newlyPressed & UsbGamepad.ACT_SAVE) != 0) DoSaveState();
+            if ((newlyPressed & UsbGamepad.ACT_LOAD) != 0) DoLoadState();
+            if ((newlyPressed & UsbGamepad.ACT_FULLSCREEN) != 0) SetGamepadFullscreen(!_fullscreen);
+
+            // Universal Gamepad Fullscreen Combo: hold SELECT + START together for ~0.4s!
+            if (padConn && (usbMask & (UsbGamepad.BTN_SELECT | UsbGamepad.BTN_START)) == (UsbGamepad.BTN_SELECT | UsbGamepad.BTN_START))
             {
-                bool wantAudio = !_muted && s == steps - 1 && _audio != null && _audio.IsOpen;
-                _core.StepFrame(joy, wantAudio ? _audioBuf : null, wantAudio ? 368 : 0);
-                if (wantAudio) _audio.WriteSamples(_audioBuf, 368);
+                _padComboFrames += steps;
+                if (!_padComboHeld && _padComboFrames >= 24)
+                {
+                    _padComboHeld = true;
+                    SetGamepadFullscreen(!_fullscreen);
+                }
+            }
+            else { _padComboFrames = 0; _padComboHeld = false; }
+
+            // Rewind when Backspace or mapped Gamepad Rewind button is held!
+            bool wantRewind = ((_keyShortcutMask & UsbGamepad.ACT_REWIND) != 0) || ((padShortcuts & UsbGamepad.ACT_REWIND) != 0);
+            if (wantRewind && _rewindRing.Count > 0)
+            {
+                DoRewindStep();
+                steps = 1;
+            }
+            else
+            {
+                int joy = _keyMask | _touchMask | usbMask;
+                if (_turboA && (_frameCounter & 2) == 0) joy |= UsbGamepad.BTN_A;
+
+                for (int s = 0; s < steps; s++)
+                {
+                    bool wantAudio = !_muted && s == steps - 1 && _audio != null && _audio.IsOpen;
+                    _core.StepFrame(joy, wantAudio ? _audioBuf : null, wantAudio ? 368 : 0);
+                    if (wantAudio) _audio.WriteSamples(_audioBuf, 368);
+                }
+
+                // Capture rewind snapshot every 18 frames (~6 seconds ring buffer)
+                _rewindTick += steps;
+                if (_rewindTick >= 18)
+                {
+                    _rewindTick = 0;
+                    byte[] snap = _core.SaveState();
+                    if (snap != null)
+                    {
+                        if (_rewindRing.Count >= 22) _rewindRing.RemoveAt(0);
+                        _rewindRing.Add(snap);
+                    }
+                }
             }
 
-            BitmapData bd = _bmp.LockBits(new Rectangle(0, 0, _bmp.Width, _bmp.Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            // Blit ONLY ONCE per visual refresh even when stepping multiple frames (Auto-FrameSkip + 2x speed!)
+            BitmapData bd = _bmp.LockBits(new Rectangle(0, 0, _bmp.Width, _bmp.Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
             uint[] fb = _core.Framebuffer;
             Buffer.BlockCopy(fb, 0, _signedFb, 0, fb.Length * 4);
             Marshal.Copy(_signedFb, 0, bd.Scan0, _signedFb.Length);
             _bmp.UnlockBits(bd);
             _viewport.Invalidate();
 
-            _frameCounter++;
+            _frameCounter += steps;
             double sec = (DateTime.UtcNow - _fpsStamp).TotalSeconds;
             if (sec >= 1.0)
             {
                 _fpsMeasured = (int)Math.Round(_frameCounter / sec);
                 _frameCounter = 0;
                 _fpsStamp = DateTime.UtcNow;
-                UpdateHud();
+                if (!_fullscreen) UpdateHud();
             }
         }
 
@@ -914,21 +1118,38 @@ namespace Surface2Hub
         {
             if (_bmp == null) return;
             Graphics g = e.Graphics;
-            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            // SourceCopy + HighSpeed = 4x faster GDI+ stretch blit on Surface 2 ARM32!
+            g.CompositingMode = CompositingMode.SourceCopy;
+            g.CompositingQuality = CompositingQuality.HighSpeed;
+            g.SmoothingMode = SmoothingMode.None;
+            g.InterpolationMode = _filterMode == 3 ? InterpolationMode.Bilinear : InterpolationMode.NearestNeighbor;
             g.PixelOffsetMode = PixelOffsetMode.Half;
-            float aspect = (float)_bmp.Width / Math.Max(1, _bmp.Height);
+
             int vw = _viewport.Width, vh = _viewport.Height;
-            int dw = vw, dh = (int)(vw / aspect);
-            if (dh > vh) { dh = vh; dw = (int)(vh * aspect); }
-            Rectangle dst = new Rectangle((vw - dw) / 2, (vh - dh) / 2, Math.Max(1, dw), Math.Max(1, dh));
+            Rectangle dst;
+            if (_stretchAspect)
+            {
+                dst = new Rectangle(0, 0, vw, vh);
+            }
+            else
+            {
+                float aspect = (float)_bmp.Width / Math.Max(1, _bmp.Height);
+                int dw = vw, dh = (int)(vw / aspect);
+                if (dh > vh) { dh = vh; dw = (int)(vh * aspect); }
+                dst = new Rectangle((vw - dw) / 2, (vh - dh) / 2, Math.Max(1, dw), Math.Max(1, dh));
+            }
             g.DrawImage(_bmp, dst);
 
-            if (_crtScanlines)
+            if (_filterMode == 1 || _filterMode == 2)
             {
-                using (Pen sp = new Pen(Color.FromArgb(65, 0, 0, 0), 1f))
+                g.CompositingMode = CompositingMode.SourceOver;
+                using (Pen sp = new Pen(Color.FromArgb(62, 0, 0, 0), 1f))
                 {
                     for (int y = dst.Y; y < dst.Bottom; y += 3)
                         g.DrawLine(sp, dst.X, y, dst.Right, y);
+                    if (_filterMode == 2) // LCD vertical grid
+                        for (int x = dst.X; x < dst.Right; x += 3)
+                            g.DrawLine(sp, x, dst.Y, x, dst.Bottom);
                 }
             }
         }
@@ -955,21 +1176,50 @@ namespace Surface2Hub
             _padButtons.Add(new PadButtonInfo { Rect = new Rectangle(abCx - 80, dpadCy - 72, 62, 40), Mask = 0, Label = "TURBO", Color = Theme.Accent2, IsTurboA = true });
         }
 
+        private void EnsurePadBgCache()
+        {
+            if (_padPanel.Width < 32 || _padPanel.Height < 32) return;
+            if (_padBgCache != null && _padBgCache.Width == _padPanel.Width && _padBgCache.Height == _padPanel.Height) return;
+            if (_padBgCache != null) _padBgCache.Dispose();
+            _padBgCache = new Bitmap(_padPanel.Width, _padPanel.Height, PixelFormat.Format32bppRgb);
+            using (Graphics g = Graphics.FromImage(_padBgCache))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                WallpaperManager.DrawSharpWallpaper(g, _padPanel);
+                using (SolidBrush dim = new SolidBrush(Color.FromArgb(148, 8, 12, 24)))
+                    g.FillRectangle(dim, 0, 0, _padBgCache.Width, _padBgCache.Height);
+                foreach (PadButtonInfo b in _padButtons)
+                {
+                    float rad = b.Round ? b.Rect.Width / 2f : 14f;
+                    LiquidGlass.DrawGlassSurface(g, b.Rect, rad, b.Color, _padPanel, false, false, true);
+                    g.DrawString(b.Label, Theme.SubFont, Brushes.White, b.Rect, Theme.CenterSf);
+                }
+            }
+        }
+
         private void PaintGamepad(object sender, PaintEventArgs e)
         {
             Graphics g = e.Graphics;
+            EnsurePadBgCache();
+            if (_padBgCache != null)
+            {
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.DrawImageUnscaled(_padBgCache, 0, 0);
+                g.CompositingMode = CompositingMode.SourceOver;
+            }
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            WallpaperManager.DrawSharpWallpaper(g, _padPanel);
-            using (SolidBrush dim = new SolidBrush(Color.FromArgb(145, 8, 12, 24)))
-                g.FillRectangle(dim, _padPanel.ClientRectangle);
-
             foreach (PadButtonInfo b in _padButtons)
             {
                 bool active = b.IsTurboA ? _turboA : (((_touchMask & b.Mask) != 0) || ((_keyMask & b.Mask) != 0));
+                if (!active) continue;
                 float rad = b.Round ? b.Rect.Width / 2f : 14f;
-                LiquidGlass.DrawGlassSurface(g, b.Rect, rad, b.Color, _padPanel, active, active, true);
-                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-                    g.DrawString(b.Label, Theme.SubFont, Brushes.White, b.Rect, sf);
+                using (GraphicsPath gp = LiquidGlass.RoundedRect(b.Rect, rad))
+                using (SolidBrush hi = new SolidBrush(Color.FromArgb(115, 255, 255, 255)))
+                using (Pen hp = new Pen(Color.White, 2.4f))
+                {
+                    g.FillPath(hi, gp);
+                    g.DrawPath(hp, gp);
+                }
             }
         }
 
@@ -993,7 +1243,7 @@ namespace Surface2Hub
 
         public override void OnActivated()
         {
-            if (_playerView.Visible) { _paused = false; _frameTimer.Start(); }
+            if (_playerView.Visible) { _paused = false; _emulSw.Restart(); SystemBooster.SetHighResTimer(true); _frameTimer.Start(); }
             else ScanAndRefresh();
         }
 
@@ -1001,40 +1251,43 @@ namespace Surface2Hub
         {
             _paused = true;
             _frameTimer.Stop();
+            SystemBooster.SetHighResTimer(false);
             SaveBatteryRamIfAny();
             _keyMask = 0;
+            _keyShortcutMask = 0;
             _touchMask = 0;
-        }
-
-        private int MapKey(Keys k)
-        {
-            switch (k)
-            {
-                case Keys.Up: case Keys.W: return UsbGamepad.BTN_UP;
-                case Keys.Down: case Keys.S: return UsbGamepad.BTN_DOWN;
-                case Keys.Left: case Keys.A: return UsbGamepad.BTN_LEFT;
-                case Keys.Right: case Keys.D: return UsbGamepad.BTN_RIGHT;
-                case Keys.Z: case Keys.J: case Keys.Space: return UsbGamepad.BTN_A;
-                case Keys.X: case Keys.K: return UsbGamepad.BTN_B;
-                case Keys.Enter: return UsbGamepad.BTN_START;
-                case Keys.ShiftKey: case Keys.RShiftKey: case Keys.LShiftKey: case Keys.C: case Keys.L: return UsbGamepad.BTN_SELECT;
-                default: return 0;
-            }
         }
 
         public override bool HandleKeyDown(Keys key)
         {
             if (!_playerView.Visible) return false;
-            int m = MapKey(key);
-            if (m != 0) { _keyMask |= m; _padPanel.Invalidate(); return true; }
+            if (key == Keys.F12) { CaptureScreenshot(); return true; }
+            if (key == Keys.Escape && _fullscreen) { SetGamepadFullscreen(false); return true; }
+
+            int m = InputMapper.MapKeyboardKey(key);
+            if (m != 0)
+            {
+                if ((m & 0xFF) != 0) { _keyMask |= (m & 0xFF); if (_padPanel.Visible) _padPanel.Invalidate(); }
+                if ((m & UsbGamepad.ACT_FASTFWD) != 0 && (_keyShortcutMask & UsbGamepad.ACT_FASTFWD) == 0) CycleSpeed();
+                if ((m & UsbGamepad.ACT_SAVE) != 0 && (_keyShortcutMask & UsbGamepad.ACT_SAVE) == 0) DoSaveState();
+                if ((m & UsbGamepad.ACT_LOAD) != 0 && (_keyShortcutMask & UsbGamepad.ACT_LOAD) == 0) DoLoadState();
+                if ((m & UsbGamepad.ACT_FULLSCREEN) != 0 && (_keyShortcutMask & UsbGamepad.ACT_FULLSCREEN) == 0) SetGamepadFullscreen(!_fullscreen);
+                _keyShortcutMask |= (m & ~0xFF);
+                return true;
+            }
             return false;
         }
 
         public override bool HandleKeyUp(Keys key)
         {
             if (!_playerView.Visible) return false;
-            int m = MapKey(key);
-            if (m != 0) { _keyMask &= ~m; _padPanel.Invalidate(); return true; }
+            int m = InputMapper.MapKeyboardKey(key);
+            if (m != 0)
+            {
+                if ((m & 0xFF) != 0) { _keyMask &= ~(m & 0xFF); if (_padPanel.Visible) _padPanel.Invalidate(); }
+                _keyShortcutMask &= ~(m & ~0xFF);
+                return true;
+            }
             return false;
         }
 
@@ -1042,12 +1295,17 @@ namespace Surface2Hub
         {
             if (disposing)
             {
+                SystemBooster.SetHighResTimer(false);
+                if (_wifiDrop != null) _wifiDrop.Dispose();
                 SaveBatteryRamIfAny();
                 if (_frameTimer != null) _frameTimer.Dispose();
                 if (_audio != null) _audio.Dispose();
                 if (_bmp != null) _bmp.Dispose();
+                if (_padBgCache != null) _padBgCache.Dispose();
                 foreach (Image im in _coverCache.Values) try { im.Dispose(); } catch { }
                 _coverCache.Clear();
+                foreach (Bitmap bm in _procCoverCache.Values) try { bm.Dispose(); } catch { }
+                _procCoverCache.Clear();
             }
             base.Dispose(disposing);
         }

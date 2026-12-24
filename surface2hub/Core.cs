@@ -26,8 +26,13 @@ namespace Surface2Hub
         public static Font TitleFont = new Font("Segoe UI", 16f, FontStyle.Bold);
         public static Font SubFont = new Font("Segoe UI", 11f, FontStyle.Bold);
         public static Font BodyFont = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+        public static Font BoldBodyFont = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+        public static Font SmallFont = new Font("Segoe UI", 8.2f, FontStyle.Regular);
+        public static Font SmallBoldFont = new Font("Segoe UI", 8.5f, FontStyle.Bold);
         public static Font MonoFont = new Font("Consolas", 9.5f, FontStyle.Regular);
         public static Font BigFont = new Font("Segoe UI", 28f, FontStyle.Bold);
+        public static readonly StringFormat CenterSf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+        public static readonly StringFormat WrapCenterSf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisWord };
 
         public static Button MakeButton(string text, Color accent, int width, int height)
         {
@@ -437,41 +442,259 @@ namespace Surface2Hub
         public const int BTN_LEFT = 0x40;
         public const int BTN_RIGHT = 0x80;
 
-        public static int Poll(int joyId, out bool connected)
+        // Extended shortcut bits returned by InputMapper.PollGamepad
+        public const int ACT_FASTFWD = 0x100;
+        public const int ACT_REWIND = 0x200;
+        public const int ACT_SAVE = 0x400;
+        public const int ACT_LOAD = 0x800;
+        public const int ACT_FULLSCREEN = 0x1000;
+
+        public static bool PollRaw(int joyId, out int buttons, out int pov, out int xpos, out int ypos)
         {
-            connected = false;
+            buttons = 0; pov = 65535; xpos = 32768; ypos = 32768;
             try
             {
                 JOYINFOEX ji = new JOYINFOEX();
                 ji.dwSize = Marshal.SizeOf(typeof(JOYINFOEX));
                 ji.dwFlags = 0xFF; // JOY_RETURNALL
-                if (joyGetPosEx(joyId, ref ji) != 0) return 0;
-                connected = true;
-                int mask = 0;
-                if (ji.dwXpos < 18000) mask |= BTN_LEFT;
-                if (ji.dwXpos > 47000) mask |= BTN_RIGHT;
-                if (ji.dwYpos < 18000) mask |= BTN_UP;
-                if (ji.dwYpos > 47000) mask |= BTN_DOWN;
-                if (ji.dwPOV != 65535 && ji.dwPOV >= 0 && ji.dwPOV <= 36000)
-                {
-                    int pov = ji.dwPOV;
-                    if (pov >= 31500 || pov <= 4500) mask |= BTN_UP;
-                    if (pov >= 4500 && pov <= 13500) mask |= BTN_RIGHT;
-                    if (pov >= 13500 && pov <= 22500) mask |= BTN_DOWN;
-                    if (pov >= 22500 && pov <= 31500) mask |= BTN_LEFT;
-                }
-                if ((ji.dwButtons & 1) != 0) mask |= BTN_A;
-                if ((ji.dwButtons & 2) != 0) mask |= BTN_B;
-                if ((ji.dwButtons & 4) != 0) mask |= BTN_B;
-                if ((ji.dwButtons & 8) != 0) mask |= BTN_A;
-                if ((ji.dwButtons & 64) != 0 || (ji.dwButtons & 256) != 0) mask |= BTN_SELECT;
-                if ((ji.dwButtons & 128) != 0 || (ji.dwButtons & 512) != 0) mask |= BTN_START;
-                return mask;
+                if (joyGetPosEx(joyId, ref ji) != 0) return false;
+                buttons = ji.dwButtons;
+                pov = ji.dwPOV;
+                xpos = ji.dwXpos;
+                ypos = ji.dwYpos;
+                return true;
             }
-            catch
+            catch { return false; }
+        }
+
+        public static int Poll(int joyId, out bool connected)
+        {
+            int shortcuts;
+            return InputMapper.PollGamepad(joyId, out connected, out shortcuts);
+        }
+    }
+
+    /// <summary>
+    /// Persistent Keyboard & USB Gamepad Key-Mapping engine (saved in Surface2Hub.cfg).
+    /// Supports binding any Keyboard Key or USB Gamepad Button/POV/Axis to all console buttons & hotkeys!
+    /// </summary>
+    public static class InputMapper
+    {
+        public static readonly string[] ActionIds = {
+            "UP", "DOWN", "LEFT", "RIGHT", "A", "B", "C", "START", "FASTFWD", "REWIND", "SAVE", "LOAD", "FULLSCREEN"
+        };
+        public static readonly string[] ActionLabels = {
+            "D-Pad UP", "D-Pad DOWN", "D-Pad LEFT", "D-Pad RIGHT",
+            "Button A (Jump/Fire)", "Button B (Action)", "Button C / SELECT", "START / Pause",
+            "Speed Toggle (1x-2x)", "Rewind (Hold)", "Quick Save State", "Quick Load State", "Toggle Fullscreen"
+        };
+        public static readonly int[] ActionMasks = {
+            UsbGamepad.BTN_UP, UsbGamepad.BTN_DOWN, UsbGamepad.BTN_LEFT, UsbGamepad.BTN_RIGHT,
+            UsbGamepad.BTN_A, UsbGamepad.BTN_B, UsbGamepad.BTN_SELECT, UsbGamepad.BTN_START,
+            UsbGamepad.ACT_FASTFWD, UsbGamepad.ACT_REWIND, UsbGamepad.ACT_SAVE, UsbGamepad.ACT_LOAD, UsbGamepad.ACT_FULLSCREEN
+        };
+
+        // Default Keyboard bindings
+        private static readonly Keys[] DefaultKeys = {
+            Keys.Up, Keys.Down, Keys.Left, Keys.Right,
+            Keys.Z, Keys.X, Keys.C, Keys.Enter,
+            Keys.Tab, Keys.Back, Keys.F5, Keys.F8, Keys.F11
+        };
+
+        // Default USB Gamepad bindings:
+        //   "POV_U/D/L/R", "BTN_0".."BTN_15" (bit index), or "NONE"
+        private static readonly string[] DefaultPads = {
+            "POV_U", "POV_D", "POV_L", "POV_R",
+            "BTN_0", "BTN_1", "BTN_2", "BTN_7",
+            "BTN_5", "BTN_4", "NONE", "NONE", "BTN_6"
+        };
+
+        private static readonly Keys[] _keys = new Keys[13];
+        private static readonly string[] _pads = new string[13];
+
+        static InputMapper()
+        {
+            Load();
+        }
+
+        public static void Load()
+        {
+            for (int i = 0; i < ActionIds.Length; i++)
             {
-                return 0;
+                string ks = AppConfig.Get("map_key_" + ActionIds[i], "");
+                Keys parsed;
+                if (!string.IsNullOrEmpty(ks) && Enum.TryParse(ks, true, out parsed)) _keys[i] = parsed;
+                else _keys[i] = DefaultKeys[i];
+
+                string ps = AppConfig.Get("map_pad_" + ActionIds[i], "");
+                _pads[i] = !string.IsNullOrEmpty(ps) ? ps : DefaultPads[i];
             }
+        }
+
+        public static void ResetDefaults()
+        {
+            for (int i = 0; i < ActionIds.Length; i++)
+            {
+                _keys[i] = DefaultKeys[i];
+                _pads[i] = DefaultPads[i];
+                AppConfig.Set("map_key_" + ActionIds[i], _keys[i].ToString());
+                AppConfig.Set("map_pad_" + ActionIds[i], _pads[i]);
+            }
+        }
+
+        public static Keys GetKey(int idx) { return _keys[idx]; }
+        public static string GetPad(int idx) { return _pads[idx]; }
+
+        public static void SetKey(int idx, Keys k)
+        {
+            _keys[idx] = k;
+            AppConfig.Set("map_key_" + ActionIds[idx], k.ToString());
+        }
+
+        public static void SetPad(int idx, string code)
+        {
+            _pads[idx] = string.IsNullOrEmpty(code) ? "NONE" : code;
+            AppConfig.Set("map_pad_" + ActionIds[idx], _pads[idx]);
+        }
+
+        public static string FormatPadCode(string code)
+        {
+            if (string.IsNullOrEmpty(code) || code == "NONE") return "Unbound";
+            if (code == "POV_U") return "D-Pad/Stick Up";
+            if (code == "POV_D") return "D-Pad/Stick Down";
+            if (code == "POV_L") return "D-Pad/Stick Left";
+            if (code == "POV_R") return "D-Pad/Stick Right";
+            if (code.StartsWith("BTN_"))
+            {
+                int n;
+                if (int.TryParse(code.Substring(4), out n)) return "Pad Button " + (n + 1);
+            }
+            return code;
+        }
+
+        public static string CaptureGamepadPress(int joyId)
+        {
+            int btns, pov, x, y;
+            if (!UsbGamepad.PollRaw(joyId, out btns, out pov, out x, out y)) return null;
+            for (int b = 0; b < 16; b++)
+                if ((btns & (1 << b)) != 0) return "BTN_" + b;
+            if (pov != 65535 && pov >= 0 && pov <= 36000)
+            {
+                if (pov >= 31500 || pov <= 4500) return "POV_U";
+                if (pov >= 4500 && pov <= 13500) return "POV_R";
+                if (pov >= 13500 && pov <= 22500) return "POV_D";
+                if (pov >= 22500 && pov <= 31500) return "POV_L";
+            }
+            if (y < 16000) return "POV_U";
+            if (y > 49000) return "POV_D";
+            if (x < 16000) return "POV_L";
+            if (x > 49000) return "POV_R";
+            return null;
+        }
+
+        public static int MapKeyboardKey(Keys k)
+        {
+            int mask = 0;
+            for (int i = 0; i < ActionIds.Length; i++)
+                if (_keys[i] == k) mask |= ActionMasks[i];
+
+            // Convenient secondary WASD / Space / Shift aliases when not conflicting
+            if (mask == 0)
+            {
+                if (k == Keys.W) mask |= UsbGamepad.BTN_UP;
+                else if (k == Keys.S) mask |= UsbGamepad.BTN_DOWN;
+                else if (k == Keys.A) mask |= UsbGamepad.BTN_LEFT;
+                else if (k == Keys.D) mask |= UsbGamepad.BTN_RIGHT;
+                else if (k == Keys.Space || k == Keys.J) mask |= UsbGamepad.BTN_A;
+                else if (k == Keys.K) mask |= UsbGamepad.BTN_B;
+                else if (k == Keys.L || k == Keys.ShiftKey || k == Keys.RShiftKey || k == Keys.LShiftKey) mask |= UsbGamepad.BTN_SELECT;
+            }
+            return mask;
+        }
+
+        private static bool IsPadCodeActive(string code, int btns, int pov, int x, int y)
+        {
+            if (string.IsNullOrEmpty(code) || code == "NONE") return false;
+            if (code == "POV_U") return y < 18000 || (pov != 65535 && (pov >= 31500 || pov <= 4500));
+            if (code == "POV_D") return y > 47000 || (pov != 65535 && pov >= 13500 && pov <= 22500);
+            if (code == "POV_L") return x < 18000 || (pov != 65535 && pov >= 22500 && pov <= 31500);
+            if (code == "POV_R") return x > 47000 || (pov != 65535 && pov >= 4500 && pov <= 13500);
+            if (code.StartsWith("BTN_"))
+            {
+                int b;
+                if (int.TryParse(code.Substring(4), out b) && b >= 0 && b < 32)
+                    return (btns & (1 << b)) != 0;
+            }
+            return false;
+        }
+
+        public static int PollGamepad(int joyId, out bool connected, out int shortcuts)
+        {
+            shortcuts = 0;
+            int btns, pov, x, y;
+            connected = UsbGamepad.PollRaw(joyId, out btns, out pov, out x, out y);
+            if (!connected) return 0;
+
+            int mask = 0;
+            for (int i = 0; i < ActionIds.Length; i++)
+            {
+                if (IsPadCodeActive(_pads[i], btns, pov, x, y))
+                {
+                    if (ActionMasks[i] < 0x100) mask |= ActionMasks[i];
+                    else shortcuts |= ActionMasks[i];
+                }
+            }
+            // Also support standard XInput/DirectInput Start (BTN_9) & Select (BTN_8) as fallback
+            if ((btns & (1 << 9)) != 0) mask |= UsbGamepad.BTN_START;
+            if ((btns & (1 << 8)) != 0) mask |= UsbGamepad.BTN_SELECT;
+            return mask;
+        }
+    }
+
+    /// <summary>
+    /// High-resolution 1ms Windows multimedia timer & RAM/Screen-Off utilities for Surface 2 ARM32.
+    /// </summary>
+    public static class SystemBooster
+    {
+        [DllImport("winmm.dll")]
+        private static extern uint timeBeginPeriod(uint uPeriod);
+        [DllImport("winmm.dll")]
+        private static extern uint timeEndPeriod(uint uPeriod);
+        [DllImport("psapi.dll")]
+        private static extern bool EmptyWorkingSet(IntPtr hProcess);
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+
+        private static bool _hiRes = false;
+
+        public static void SetHighResTimer(bool enable)
+        {
+            try
+            {
+                if (enable && !_hiRes) { timeBeginPeriod(1); _hiRes = true; }
+                else if (!enable && _hiRes) { timeEndPeriod(1); _hiRes = false; }
+            }
+            catch { }
+        }
+
+        public static long BoostMemory()
+        {
+            long before = GC.GetTotalMemory(false);
+            try
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                EmptyWorkingSet(System.Diagnostics.Process.GetCurrentProcess().Handle);
+            }
+            catch { }
+            return Math.Max(0, before - GC.GetTotalMemory(false));
+        }
+
+        public static void TurnOffDisplay(IntPtr hwnd)
+        {
+            try { SendMessage(hwnd == IntPtr.Zero ? (IntPtr)0xFFFF : hwnd, 0x0112, (IntPtr)0xF170, (IntPtr)2); }
+            catch { }
         }
     }
 

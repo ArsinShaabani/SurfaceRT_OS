@@ -43,7 +43,7 @@ namespace Surface2Hub
 
         public MainForm()
         {
-            this.Text = "Surface2Hub v3.0 — iOS 27 Liquid Glass + RomM Vault";
+            this.Text = "Surface2Hub v3.1 — Ultra-Smooth 60FPS + RomM + Multi-Monitor";
             this.Size = new Size(1280, 780);
             this.MinimumSize = new Size(840, 560);
             this.StartPosition = FormStartPosition.CenterScreen;
@@ -432,6 +432,11 @@ namespace Surface2Hub
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
+            if (_current != null && _current.HandleKeyDown(e.KeyCode))
+            {
+                e.Handled = true;
+                return;
+            }
             if (e.KeyCode == Keys.F11)
             {
                 SetFullscreen(!_isFullscreen);
@@ -441,11 +446,6 @@ namespace Surface2Hub
             if (e.KeyCode == Keys.Escape && (_isFullscreen || _immersiveContentFs))
             {
                 SetFullscreen(false);
-                e.Handled = true;
-                return;
-            }
-            if (_current != null && _current.HandleKeyDown(e.KeyCode))
-            {
                 e.Handled = true;
                 return;
             }
@@ -584,12 +584,13 @@ namespace Surface2Hub
             if (genst == null || !gen.LoadState(genst)) return 21;
             checks++;
 
-            // 8. Liquid Glass Wallpaper & Frosted Blur engine + Startup reader
+            // 8. Liquid Glass Wallpaper & Frosted Blur + InputMapper + Startup reader
             WallpaperManager.EnsureSize(new Size(640, 360));
             bool _ = StartupManager.IsStartupEnabled();
+            if ((InputMapper.MapKeyboardKey(InputMapper.GetKey(4)) & UsbGamepad.BTN_A) == 0) return 22;
             checks++;
 
-            Console.WriteLine("Surface2Hub v3.0 --selftest PASSED (" + checks + "/8 suites OK)");
+            Console.WriteLine("Surface2Hub v3.1 --selftest PASSED (" + checks + "/8 suites OK)");
             return 0;
         }
 
