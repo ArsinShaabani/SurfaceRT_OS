@@ -14,7 +14,6 @@ echo Compiling Surface2Hub.exe v3.0 (.NET 4.5 AnyCPU -> iOS 27 Liquid Glass + Ro
 "%CSC%" /nologo /optimize+ /platform:anycpu /target:winexe ^
     /out:"%OUT%\Surface2Hub.exe" ^
     /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
-    /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll ^
     "%DIR%Core.cs" ^
     "%DIR%LiquidGlass.cs" ^
     "%DIR%SystemModules.cs" ^

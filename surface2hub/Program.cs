@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
-using System.IO.Compression;
 using System.Windows.Forms;
 
 namespace Surface2Hub
@@ -539,16 +538,12 @@ namespace Surface2Hub
             if (smsst == null || !sms.LoadState(smsst)) return 15;
             checks++;
 
-            // 6. RomM Vault (.ZIP extraction + .IPS patcher)
+            // 6. RomM Vault (WinRT-safe MiniZip Deflate .ZIP extraction + .IPS patcher)
             string tmpZip = Path.Combine(Path.GetTempPath(), "s2h_romm_selftest.zip");
             try
             {
                 if (File.Exists(tmpZip)) File.Delete(tmpZip);
-                using (ZipArchive za = ZipFile.Open(tmpZip, ZipArchiveMode.Create))
-                {
-                    ZipArchiveEntry ent = za.CreateEntry("Super Test Bros (USA).nes");
-                    using (Stream s = ent.Open()) s.Write(nesRom, 0, nesRom.Length);
-                }
+                MiniZip.WriteSingleFileZip(tmpZip, "Super Test Bros (USA).nes", nesRom);
                 RomEntry ze = RomMVault.InspectFile(tmpZip);
                 if (ze == null || ze.Platform != RomPlatform.NES || !ze.NativePlayable) return 16;
                 byte[] unzipped = RomMVault.ReadRomBytes(ze);

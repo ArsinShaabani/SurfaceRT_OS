@@ -269,26 +269,16 @@ namespace Surface2Hub
         {
             try
             {
-                using (ZipArchive za = ZipFile.OpenRead(zipPath))
+                List<MiniZipEntry> entries = MiniZip.ListEntries(zipPath);
+                foreach (MiniZipEntry ent in entries)
                 {
-                    foreach (ZipArchiveEntry ent in za.Entries)
-                    {
-                        if (ent.Length == 0) continue;
-                        string ext = Path.GetExtension(ent.Name).ToLowerInvariant();
-                        if (!IsRomExtension(ext)) continue;
-                        byte[] head = new byte[Math.Min(4096, (int)ent.Length)];
-                        using (Stream s = ent.Open())
-                        {
-                            int got = 0;
-                            while (got < head.Length)
-                            {
-                                int n = s.Read(head, got, head.Length - got);
-                                if (n <= 0) break;
-                                got += n;
-                            }
-                        }
-                        return BuildEntry(zipPath, ent.FullName, ent.Name, head, ent.Length);
-                    }
+                    if (ent.UncompressedSize == 0) continue;
+                    string shortName = Path.GetFileName(ent.FullName.Replace('/', '\\'));
+                    string ext = Path.GetExtension(shortName).ToLowerInvariant();
+                    if (!IsRomExtension(ext)) continue;
+                    byte[] head = MiniZip.ReadEntryBytes(zipPath, ent, 4096);
+                    if (head == null || head.Length == 0) continue;
+                    return BuildEntry(zipPath, ent.FullName, shortName, head, ent.UncompressedSize);
                 }
             }
             catch { }
@@ -413,17 +403,11 @@ namespace Surface2Hub
             if (entry == null || string.IsNullOrEmpty(entry.FilePath)) return null;
             if (!string.IsNullOrEmpty(entry.ZipEntryName))
             {
-                using (ZipArchive za = ZipFile.OpenRead(entry.FilePath))
-                {
-                    ZipArchiveEntry ze = za.GetEntry(entry.ZipEntryName);
-                    if (ze == null) return null;
-                    using (Stream s = ze.Open())
-                    using (MemoryStream ms = new MemoryStream())
-                    {
-                        s.CopyTo(ms);
-                        return ms.ToArray();
-                    }
-                }
+                List<MiniZipEntry> entries = MiniZip.ListEntries(entry.FilePath);
+                foreach (MiniZipEntry ze in entries)
+                    if (string.Equals(ze.FullName, entry.ZipEntryName, StringComparison.OrdinalIgnoreCase))
+                        return MiniZip.ReadEntryBytes(entry.FilePath, ze, -1);
+                return null;
             }
             return File.ReadAllBytes(entry.FilePath);
         }
@@ -630,6 +614,212 @@ namespace Surface2Hub
 
                 using (Pen rim = new Pen(Color.FromArgb(145, 255, 255, 255), 1.3f))
                     g.DrawPath(rim, gp);
+            }
+        }
+    }
+
+    public class MiniZipEntry
+    {
+        public string FullName;
+        public ushort Method;
+        public uint CompressedSize;
+        public uint UncompressedSize;
+        public uint LocalHeaderOffset;
+    }
+
+    /// <summary>
+    /// Zero-dependency .ZIP reader & Deflate helper using ONLY System.IO.Compression.DeflateStream (built into System.dll on Windows RT 8.1!).
+    /// Eliminates System.IO.Compression.FileSystem.dll which is missing on Surface 2 / Windows RT 8.1 ARM32.
+    /// </summary>
+    public static class MiniZip
+    {
+        public static List<MiniZipEntry> ListEntries(string zipPath)
+        {
+            List<MiniZipEntry> list = new List<MiniZipEntry>();
+            try
+            {
+                using (FileStream fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (BinaryReader br = new BinaryReader(fs))
+                {
+                    if (fs.Length < 22) return list;
+                    int scanLen = (int)Math.Min(fs.Length, 65557);
+                    fs.Position = fs.Length - scanLen;
+                    byte[] tail = br.ReadBytes(scanLen);
+                    int eocdPos = -1;
+                    for (int i = tail.Length - 22; i >= 0; i--)
+                    {
+                        if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06)
+                        {
+                            eocdPos = i;
+                            break;
+                        }
+                    }
+                    if (eocdPos < 0) return list;
+
+                    ushort entryCount = BitConverter.ToUInt16(tail, eocdPos + 10);
+                    uint cdOffset = BitConverter.ToUInt32(tail, eocdPos + 16);
+                    if (cdOffset >= fs.Length) return list;
+
+                    fs.Position = cdOffset;
+                    for (int i = 0; i < entryCount; i++)
+                    {
+                        if (fs.Position + 46 > fs.Length) break;
+                        uint sig = br.ReadUInt32();
+                        if (sig != 0x02014B50u) break;
+                        br.ReadUInt16(); // ver made
+                        br.ReadUInt16(); // ver needed
+                        br.ReadUInt16(); // flags
+                        ushort method = br.ReadUInt16();
+                        br.ReadUInt16(); // time
+                        br.ReadUInt16(); // date
+                        br.ReadUInt32(); // crc
+                        uint compSz = br.ReadUInt32();
+                        uint uncompSz = br.ReadUInt32();
+                        ushort nameLen = br.ReadUInt16();
+                        ushort extraLen = br.ReadUInt16();
+                        ushort commentLen = br.ReadUInt16();
+                        br.ReadUInt16(); // disk
+                        br.ReadUInt16(); // int attr
+                        br.ReadUInt32(); // ext attr
+                        uint localOff = br.ReadUInt32();
+                        byte[] nameBytes = br.ReadBytes(nameLen);
+                        if (extraLen + commentLen > 0) fs.Position += extraLen + commentLen;
+
+                        string name = Encoding.UTF8.GetString(nameBytes);
+                        if (!name.EndsWith("/") && !name.EndsWith("\\"))
+                        {
+                            list.Add(new MiniZipEntry
+                            {
+                                FullName = name,
+                                Method = method,
+                                CompressedSize = compSz,
+                                UncompressedSize = uncompSz,
+                                LocalHeaderOffset = localOff
+                            });
+                        }
+                    }
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        public static byte[] ReadEntryBytes(string zipPath, MiniZipEntry ent, int maxBytes)
+        {
+            if (ent == null) return null;
+            try
+            {
+                using (FileStream fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (BinaryReader br = new BinaryReader(fs))
+                {
+                    if (ent.LocalHeaderOffset + 30 > fs.Length) return null;
+                    fs.Position = ent.LocalHeaderOffset;
+                    if (br.ReadUInt32() != 0x04034B50u) return null;
+                    fs.Position = ent.LocalHeaderOffset + 26;
+                    ushort nameLen = br.ReadUInt16();
+                    ushort extraLen = br.ReadUInt16();
+                    long dataPos = ent.LocalHeaderOffset + 30 + nameLen + extraLen;
+                    if (dataPos > fs.Length) return null;
+                    fs.Position = dataPos;
+
+                    int want = maxBytes > 0 ? Math.Min(maxBytes, (int)ent.UncompressedSize) : (int)ent.UncompressedSize;
+                    if (want <= 0) return new byte[0];
+
+                    if (ent.Method == 0) // Stored (uncompressed)
+                    {
+                        byte[] raw = new byte[want];
+                        int got = 0;
+                        while (got < want)
+                        {
+                            int n = fs.Read(raw, got, want - got);
+                            if (n <= 0) break;
+                            got += n;
+                        }
+                        if (got == want) return raw;
+                        byte[] trim = new byte[got];
+                        Buffer.BlockCopy(raw, 0, trim, 0, got);
+                        return trim;
+                    }
+                    else if (ent.Method == 8) // Deflate (System.dll built-in!)
+                    {
+                        byte[] comp = br.ReadBytes((int)ent.CompressedSize);
+                        using (MemoryStream cms = new MemoryStream(comp))
+                        using (DeflateStream ds = new DeflateStream(cms, CompressionMode.Decompress))
+                        {
+                            byte[] outBuf = new byte[want];
+                            int got = 0;
+                            while (got < want)
+                            {
+                                int n = ds.Read(outBuf, got, want - got);
+                                if (n <= 0) break;
+                                got += n;
+                            }
+                            if (got == want) return outBuf;
+                            byte[] trim = new byte[got];
+                            Buffer.BlockCopy(outBuf, 0, trim, 0, got);
+                            return trim;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static void WriteSingleFileZip(string zipPath, string entryName, byte[] data)
+        {
+            byte[] nameBytes = Encoding.UTF8.GetBytes(entryName);
+            uint crc = RomMVault.ComputeCrc32(data);
+            byte[] comp;
+            using (MemoryStream cms = new MemoryStream())
+            {
+                using (DeflateStream ds = new DeflateStream(cms, CompressionMode.Compress, true))
+                    ds.Write(data, 0, data.Length);
+                comp = cms.ToArray();
+            }
+
+            using (FileStream fs = new FileStream(zipPath, FileMode.Create, FileAccess.Write))
+            using (BinaryWriter bw = new BinaryWriter(fs))
+            {
+                // Local File Header
+                bw.Write(0x04034B50u);
+                bw.Write((ushort)20);
+                bw.Write((ushort)0);
+                bw.Write((ushort)8); // Deflate
+                bw.Write((ushort)0); bw.Write((ushort)0);
+                bw.Write(crc);
+                bw.Write((uint)comp.Length);
+                bw.Write((uint)data.Length);
+                bw.Write((ushort)nameBytes.Length);
+                bw.Write((ushort)0);
+                bw.Write(nameBytes);
+                bw.Write(comp);
+
+                uint cdStart = (uint)fs.Position;
+                // Central Directory Header
+                bw.Write(0x02014B50u);
+                bw.Write((ushort)20); bw.Write((ushort)20);
+                bw.Write((ushort)0);
+                bw.Write((ushort)8);
+                bw.Write((ushort)0); bw.Write((ushort)0);
+                bw.Write(crc);
+                bw.Write((uint)comp.Length);
+                bw.Write((uint)data.Length);
+                bw.Write((ushort)nameBytes.Length);
+                bw.Write((ushort)0); bw.Write((ushort)0);
+                bw.Write((ushort)0); bw.Write((ushort)0);
+                bw.Write(0u);
+                bw.Write(0u);
+                bw.Write(nameBytes);
+
+                uint cdSize = (uint)fs.Position - cdStart;
+                // End of Central Directory
+                bw.Write(0x06054B50u);
+                bw.Write((ushort)0); bw.Write((ushort)0);
+                bw.Write((ushort)1); bw.Write((ushort)1);
+                bw.Write(cdSize);
+                bw.Write(cdStart);
+                bw.Write((ushort)0);
             }
         }
     }
