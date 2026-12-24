@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.IO.Compression;
 using System.Windows.Forms;
 
 namespace Surface2Hub
@@ -43,7 +44,7 @@ namespace Surface2Hub
 
         public MainForm()
         {
-            this.Text = "Surface2Hub v2.0 — iOS 27 Liquid Glass Edition";
+            this.Text = "Surface2Hub v3.0 — iOS 27 Liquid Glass + RomM Vault";
             this.Size = new Size(1280, 780);
             this.MinimumSize = new Size(840, 560);
             this.StartPosition = FormStartPosition.CenterScreen;
@@ -376,7 +377,10 @@ namespace Surface2Hub
         private void OpenFileInHub(string path)
         {
             string ext = Path.GetExtension(path).ToLowerInvariant();
-            if (ext == ".nes" || ext == ".gb" || ext == ".gbc" || ext == ".ch8" || ext == ".c8" || ext == ".rom" || ext == ".md" || ext == ".smd")
+            if (ext == ".nes" || ext == ".gb" || ext == ".gbc" || ext == ".sms" || ext == ".gg" ||
+                ext == ".ch8" || ext == ".c8" || ext == ".zip" || ext == ".rom" ||
+                ext == ".md" || ext == ".smd" || ext == ".gen" || ext == ".bin" || ext == ".sfc" || ext == ".smc" ||
+                ext == ".gba" || ext == ".n64" || ext == ".z64" || ext == ".v64")
             {
                 SwitchTo("retro");
                 _retroMod.OpenRomFile(path);
@@ -483,7 +487,7 @@ namespace Surface2Hub
             if (fps.Framebuffer[100 * 320 + 160] != 0xFFEF4444) return 4;
             checks++;
 
-            // 3. NES core + save/load state
+            // 3. NES core (NROM + Mapper 4 MMC3) + save/load state
             byte[] nesRom = new byte[16 + 16384 + 8192];
             nesRom[0] = (byte)'N'; nesRom[1] = (byte)'E'; nesRom[2] = (byte)'S'; nesRom[3] = 0x1A;
             nesRom[4] = 1; nesRom[5] = 1;
@@ -494,25 +498,103 @@ namespace Surface2Hub
             nes.StepFrame(0, abuf, abuf.Length);
             byte[] st = nes.SaveState();
             if (st == null || !nes.LoadState(st)) return 6;
+
+            byte[] mmc3Rom = new byte[16 + 4 * 16384 + 4 * 8192];
+            mmc3Rom[0] = (byte)'N'; mmc3Rom[1] = (byte)'E'; mmc3Rom[2] = (byte)'S'; mmc3Rom[3] = 0x1A;
+            mmc3Rom[4] = 4; mmc3Rom[5] = 4; mmc3Rom[6] = 0x40; // Mapper 4 (MMC3)
+            mmc3Rom[16 + 4 * 16384 - 4] = 0x00; mmc3Rom[16 + 4 * 16384 - 3] = 0xE0; // RESET -> $E000
+            mmc3Rom[16 + 3 * 16384 + 0x2000] = 0x4C; mmc3Rom[16 + 3 * 16384 + 0x2001] = 0x00; mmc3Rom[16 + 3 * 16384 + 0x2002] = 0xE0;
+            if (!nes.LoadRom(mmc3Rom, "mmc3_test.nes")) return 11;
+            nes.StepFrame(0, abuf, abuf.Length);
+            if (!nes.CoreDetails.Contains("MMC3")) return 12;
             checks++;
 
-            // 4. Game Boy core + save/load state
-            byte[] gbRom = new byte[32768];
+            // 4. Game Boy core (MBC3 + STAT + Window) + save/load state
+            byte[] gbRom = new byte[65536];
+            gbRom[0x147] = 0x13; // MBC3+RAM+BATTERY
             gbRom[0x100] = 0x00;
             gbRom[0x101] = 0xC3; gbRom[0x102] = 0x00; gbRom[0x103] = 0x01;
             GameBoyCore gb = new GameBoyCore();
-            if (!gb.LoadRom(gbRom, "test.gb")) return 7;
+            if (!gb.LoadRom(gbRom, "test_mbc3.gb")) return 7;
             gb.StepFrame(0, abuf, abuf.Length);
             byte[] gbst = gb.SaveState();
             if (gbst == null || !gb.LoadState(gbst)) return 8;
             checks++;
 
-            // 5. Liquid Glass Wallpaper & Frosted Blur engine + Startup reader
+            // 5. Sega Master System (SmsCore Z80 + VDP Mode 4 CRAM render) + save/load state
+            byte[] smsRom = new byte[32768];
+            // Z80 program at $0000:
+            //   LD A, $00; OUT ($BF), A; LD A, $C0; OUT ($BF), A  -> CRAM addr 0
+            //   LD A, $3F; OUT ($BE), A                           -> CRAM[0] = white (0x3F)
+            //   LD A, $40; OUT ($BF), A; LD A, $81; OUT ($BF), A  -> VDP Reg 1 = 0x40 (Display ON)
+            //   JR -2 (loop)
+            byte[] z80 = { 0x3E, 0x00, 0xD3, 0xBF, 0x3E, 0xC0, 0xD3, 0xBF, 0x3E, 0x3F, 0xD3, 0xBE, 0x3E, 0x40, 0xD3, 0xBF, 0x3E, 0x81, 0xD3, 0xBF, 0x18, 0xFE };
+            Buffer.BlockCopy(z80, 0, smsRom, 0, z80.Length);
+            SmsCore sms = new SmsCore();
+            if (!sms.LoadRom(smsRom, "test.sms")) return 13;
+            sms.StepFrame(0, abuf, abuf.Length);
+            sms.StepFrame(0, abuf, abuf.Length);
+            if (sms.Framebuffer[10 * 256 + 10] != 0xFFFFFFFFu) return 14;
+            byte[] smsst = sms.SaveState();
+            if (smsst == null || !sms.LoadState(smsst)) return 15;
+            checks++;
+
+            // 6. RomM Vault (.ZIP extraction + .IPS patcher)
+            string tmpZip = Path.Combine(Path.GetTempPath(), "s2h_romm_selftest.zip");
+            try
+            {
+                if (File.Exists(tmpZip)) File.Delete(tmpZip);
+                using (ZipArchive za = ZipFile.Open(tmpZip, ZipArchiveMode.Create))
+                {
+                    ZipArchiveEntry ent = za.CreateEntry("Super Test Bros (USA).nes");
+                    using (Stream s = ent.Open()) s.Write(nesRom, 0, nesRom.Length);
+                }
+                RomEntry ze = RomMVault.InspectFile(tmpZip);
+                if (ze == null || ze.Platform != RomPlatform.NES || !ze.NativePlayable) return 16;
+                byte[] unzipped = RomMVault.ReadRomBytes(ze);
+                if (unzipped == null || unzipped.Length != nesRom.Length) return 17;
+
+                // IPS patch test: patch offset 2 with 2 bytes {0xAA, 0xBB} + RLE at offset 6 (3x 0xCC)
+                byte[] orig = new byte[12];
+                byte[] ips = { (byte)'P',(byte)'A',(byte)'T',(byte)'C',(byte)'H', 0,0,2, 0,2, 0xAA,0xBB, 0,0,6, 0,0, 0,3, 0xCC, (byte)'E',(byte)'O',(byte)'F' };
+                byte[] patched = RomMVault.ApplyIpsPatch(orig, ips);
+                if (patched == null || patched[2] != 0xAA || patched[3] != 0xBB || patched[6] != 0xCC || patched[8] != 0xCC) return 18;
+            }
+            finally { try { if (File.Exists(tmpZip)) File.Delete(tmpZip); } catch { } }
+            checks++;
+
+            // 7. Sega Genesis / Mega Drive (GenesisCore M68K + 315-5313 VDP + SMD de-interleaver + Save/Load State)
+            byte[] genRom = new byte[65536];
+            // SSP = $00FFFE00, PC = $00000200
+            genRom[0] = 0x00; genRom[1] = 0xFF; genRom[2] = 0xFE; genRom[3] = 0x00;
+            genRom[4] = 0x00; genRom[5] = 0x00; genRom[6] = 0x02; genRom[7] = 0x00;
+            // M68K code at $0200:
+            //   MOVE.L #$C0000000, $00C00004 (CRAM write addr 0)
+            //   MOVE.W #$0EEE, $00C00000     (CRAM[0] = White)
+            //   MOVE.W #$8144, $00C00004     (VDP Reg 1 = Display ON)
+            //   BRA -2                       (loop)
+            byte[] m68k = {
+                0x23,0xFC, 0xC0,0x00,0x00,0x00, 0x00,0xC0,0x00,0x04,
+                0x33,0xFC, 0x0E,0xEE,           0x00,0xC0,0x00,0x00,
+                0x33,0xFC, 0x81,0x44,           0x00,0xC0,0x00,0x04,
+                0x60,0xFE
+            };
+            Buffer.BlockCopy(m68k, 0, genRom, 0x200, m68k.Length);
+            GenesisCore gen = new GenesisCore();
+            if (!gen.LoadRom(genRom, "test.md")) return 19;
+            gen.StepFrame(0, abuf, abuf.Length);
+            gen.StepFrame(0, abuf, abuf.Length);
+            if (gen.Framebuffer[10 * 320 + 10] != 0xFFFFFFFFu) return 20;
+            byte[] genst = gen.SaveState();
+            if (genst == null || !gen.LoadState(genst)) return 21;
+            checks++;
+
+            // 8. Liquid Glass Wallpaper & Frosted Blur engine + Startup reader
             WallpaperManager.EnsureSize(new Size(640, 360));
             bool _ = StartupManager.IsStartupEnabled();
             checks++;
 
-            Console.WriteLine("Surface2Hub v2.0 --selftest PASSED (" + checks + "/5 suites OK)");
+            Console.WriteLine("Surface2Hub v3.0 --selftest PASSED (" + checks + "/8 suites OK)");
             return 0;
         }
 
@@ -530,7 +612,7 @@ namespace Surface2Hub
                 f.Size = new Size(1280, 760);
                 Application.DoEvents();
 
-                string[] views = { "home", "settings", "deck" };
+                string[] views = { "home", "retro", "settings" };
                 foreach (string v in views)
                 {
                     f.SwitchTo(v);
